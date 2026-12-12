@@ -1,67 +1,53 @@
-# B525 LTE Auto Setup
+# B525 Router Setup
 
-A standalone Windows dashboard for the Huawei B525s-65a. It signs in to the
-router automatically, reuses a recently cached session, runs the first-time
-setup when the router still uses its factory password, and shows live signal,
-device, band, antenna and DNS controls.
+A complete setup suite for the Huawei B525s-65a LTE router, with a Windows
+desktop dashboard and an Android companion app. Both clients sign in
+automatically, reuse a recent session, run first-time setup, and expose live
+signal, device, band, antenna and DNS controls.
 
-The app is written in Python with Tkinter, performs all network work on a
-background thread, and is packaged as a single windowed executable.
+## Features
 
-## Repository contents
+### Windows dashboard
 
-- **Windows dashboard** — source at the repository root, built as
-  `dist\B525-AutoSetup.exe`.
-- **Android app** — source in `android\`, built as `dist\B525-Mobile.apk`.
-  See `android\README.md` for build and usage details.
+- Automatic router sign-in with a short-lived session cache and clean logout.
+- First-time Quick Setup when the router still uses its factory password:
+  enables automatic firmware updates, applies the configured Wi-Fi and admin
+  credentials, locks LTE Band 3 (1800 MHz), and selects the External antenna.
+- Live signal gauges for RSRP, RSSI, SINR and RSRQ.
+- Immediate LTE band, antenna and DNS controls, verified after each change.
+- Wi-Fi and Wired client counts, refreshed automatically.
+- Single windowed executable; no Python installation required.
 
-## Windows deliverable
+### Android app
 
-```
-dist\B525-AutoSetup.exe
-```
+- Full-screen dark dashboard matching the Windows layout.
+- Auto Setup runs at launch and can be re-run from the main screen.
+- Does not change the Wi-Fi SSID, Wi-Fi key, or router admin password.
+- Locks LTE Band 3 (1800 MHz), selects the External antenna, and reads live
+  signal values.
+- Shows a reconnect banner and resumes setup if the router's radio restarts.
+- Keeps traffic bound to the router's Wi-Fi network so Android does not fall
+  back to mobile data.
+- Router address and admin password can be changed in the in-app settings;
+  reboot is available with confirmation.
 
-Double-click the executable. No Python installation is required.
+## Quick Start
 
-## Launch behavior
+### Windows
 
-1. If a session was saved in the last 60 seconds, the app probes the router and
-   reuses it.
-2. Otherwise it signs in. The configured password `admin1234` is tried first;
-   the factory default `admin` is only a fallback.
-3. If `admin1234` works, the app enters dashboard mode immediately and changes
-   nothing on the router.
-4. If only `admin` works, the full Quick Setup runs automatically with no
-   confirmation popups:
-   - enables automatic firmware updates;
-   - sets the primary 2.4 GHz Wi-Fi to `zain-B525-CA08` / `12345677`;
-   - changes the router admin password to `admin1234`;
-   - signs in again;
-   - locks LTE Band 3 (1800 MHz);
-   - sets both antenna ports to External.
-5. The app then starts live polling and leaves the router alone.
+1. Download `dist\B525-AutoSetup.exe`.
+2. Double-click the executable — no installation is required.
+3. For first-time setup, connect the PC by Ethernet. Wi-Fi clients will
+   disconnect briefly when the router's wireless settings are applied.
 
-A lockout response (`108010`) stops the login sequence immediately, so the app
-never burns through repeated retries. Wait for the router's lockout timer to
-expire before trying again.
+### Android
 
-### Session reuse and clean logout
+1. Download `dist\B525-Mobile.apk`.
+2. Allow installation from unknown sources when prompted.
+3. Connect the phone to the router's Wi-Fi network.
+4. Open the app. Auto Setup starts automatically.
 
-The cookie and token are cached in `%TEMP%\b525_session.json` for 60 seconds.
-Closing the window saves the session and starts a detached cleanup helper that
-logs out after the reuse window. If the app is reopened in that window, the
-cache timestamp is refreshed and the pending logout is skipped.
-
-The cache contains the router password so an expired session can be renewed
-automatically. Delete the file if you do not want it left on the computer.
-
-## Dashboard
-
-The window is fixed at `940x650`, cannot be resized or maximized, and shows only
-Minimize and Close buttons. There is a single **Refresh** control; connection,
-setup and monitoring start automatically.
-
-### Signal gauges
+## Dashboard Gauges & Controls
 
 | Gauge | Range | Unit |
 |-------|-------|------|
@@ -73,99 +59,61 @@ setup and monitoring start automatically.
 Gauge fill runs from red through orange and yellow to green on a gray track.
 Signal values and connected-device counts refresh every 2 seconds.
 
-### Router controls
+The dashboard provides three router controls, each applied immediately and
+verified against the router:
 
-All three dropdowns apply immediately and are verified against the router:
+- **LTE band** — Auto, 2G/3G/4G-only modes, single LTE bands, and 4G+
+  carrier-aggregation combinations.
+- **Antenna** — External, Internal, Auto or Mix.
+- **DNS** — Auto (ISP), Google DNS, or Cloudflare DNS.
 
-- **LTE band** — the firmware's own list of Auto, 2G/3G/4G-only modes, single
-  LTE bands and 4G+ carrier-aggregation combinations. The current mode and band
-  are selected when the dashboard loads. Band 3 is stored as `LTEBand=4`.
-- **Antenna** — External, Internal, Auto or Mix, written through
-  `api/device/antenna_set_type`.
-- **DNS** — Auto (ISP) disables manual DNS; Google DNS uses `8.8.8.8` /
-  `8.8.4.4`; Cloudflare DNS uses `1.1.1.1` / `1.0.0.1`. Settings are written
-  through `api/cradle/basic-info` with the firmware's whole-document RSA
-  encryption.
+**Wi-Fi** and **Wired** badges show the number of connected clients.
 
-**Wi-Fi** and **Wired** badges show the number of connected clients, refreshed
-with the same 2-second polling loop.
+## Building from Source
 
-## Important notes
+### Windows
 
-- **First launch can change router settings.** The 2.4 GHz name/key, admin
-  password, LTE band and antenna mode are written only when the app signs in
-  with the factory `admin` password.
-- The app never changes 5 GHz or guest Wi-Fi settings.
-- Use an Ethernet connection when running the first-time setup. Wi-Fi devices
-  on the 2.4 GHz network will disconnect when the new name/key is applied.
-- If the 2.4 GHz network is disabled, setup stops with a message instead of
-  silently enabling it.
-- The auto-update configuration exposes only the firmware's `auto_update` and
-  `ui_download` switches. The 03:00–05:00 idle update window is managed by the
-  router firmware.
-- Band 3 is `LTEBand=4`; `NetworkMode=03` means LTE-only.
-- Router password, SSID, Wi-Fi key and other constants are defined near the top
-  of `router_client.py`.
-
-If something fails, the app shows the failing step and a readable reason. The
-log is written to:
-
-```
-%LOCALAPPDATA%\B525 Auto Setup\logs\app.log
-```
-
-## Building from source
-
-Requirements on Windows:
-
-- Python 3.10+
-- `requests`, `pyinstaller`, `pillow`
+Requirements: Python 3.10 or newer, plus `requests`, `pyinstaller` and
+`pillow`.
 
 ```powershell
 python -m pip install requests pyinstaller pillow
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-`build.ps1` regenerates the icon when needed and produces
-`dist\B525-AutoSetup.exe` with PyInstaller `--onefile --noconsole`.
+The build produces `dist\B525-AutoSetup.exe`.
 
-## Development tools
+### Android
 
-Read-only live probe (login and GET requests only; no configuration writes):
-
-```powershell
-python tools\probe_readonly.py
-```
-
-Run the automated tests against the local mock router (no real router access):
+See [`android/README.md`](android/README.md) for the full toolchain and build
+instructions. The short version:
 
 ```powershell
-python -m unittest discover -s tests -v
+$env:JAVA_HOME = "C:\path\to\jdk-17"
+$env:ANDROID_HOME = "C:\path\to\android-sdk"
+$env:ANDROID_SDK_ROOT = $env:ANDROID_HOME
+gradle :app:assembleDebug
 ```
 
-Project layout:
+The build produces `android\app\build\outputs\apk\debug\B525-Mobile.apk`.
 
-```
-main.py                  GUI entry point, logging and session-janitor mode
-ui.py                    Fixed dark dashboard, gauges and router controls
-flow.py                  Automatic startup and six-step Quick Setup workflow
-router_client.py         HiLink client: session cache, login, tokens, RSA, APIs
-tests/mock_router.py     Local HiLink mock server
-tests/test_flow.py       Flow, login, session, control and parser tests
-tools/make_icon.py       Icon generator
-tools/probe_readonly.py  Live read-only diagnostic probe
-build.ps1                PyInstaller build script
-```
+### Configuration
 
-## Compatibility
+The desktop client uses the values configured in `router_client.py`:
+
+- admin password: `<configured-admin-password>`
+- Wi-Fi SSID: `<configured-ssid>`
+- Wi-Fi key: `<configured-wifi-key>`
+
+Never commit real credentials to a public repository.
+
+## Router Compatibility
 
 Tested against a Huawei B525s-65a with:
 
 - Software version `11.170.61.00.632`
 - Web UI version `21.100.44.00.03`
-- SCRAM login enabled
-- 2.4 GHz primary SSID at index 0 in `api/wlan/multi-basic-settings`
+- SCRAM authentication enabled
 
-Other HiLink firmware versions may expose different XML fields or endpoints.
-The read-only probe is the safest way to check compatibility before running the
-first-time setup.
+Other HiLink firmware versions may expose different fields or endpoints.
+Verify compatibility before running first-time setup.

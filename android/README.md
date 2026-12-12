@@ -1,35 +1,31 @@
 # B525 Mobile (Android)
 
-Standalone Android app that reuses the proven B525 HiLink client from the
-Windows dashboard. The UI is a full-screen dark WebView; networking and router
-logic run in embedded Python through Chaquopy.
+The Android companion to the B525 Router Setup suite. It reuses the proven
+B525 HiLink client from the Windows dashboard, with a full-screen dark WebView
+and embedded Python running through Chaquopy.
 
-## Artifact
+## Features
 
-```
-<repository root>\dist\B525-Mobile.apk
-```
-
-- Package: `com.elliot.b525mobile`
-- `minSdk 26`, `compileSdk 35`, `targetSdk 35`
-- ABI: `arm64-v8a`
-- Debug-signed; enable installation from unknown sources.
-
-## Behavior
-
-- Connect the phone to the router's Wi-Fi before opening the app.
-- Auto Setup starts automatically at launch and can be re-run from the button.
-- It signs in with `admin1234`, falling back to the factory `admin` password.
-- It does **not** change the Wi-Fi SSID, Wi-Fi password, or admin password.
-- It locks LTE Band 3 (1800 MHz), selects the External antenna, and reads live
+- Auto Setup at launch and from the main screen.
+- Signs in with the configured admin password, falling back to the router's
+  factory default password.
+- Does **not** change the Wi-Fi SSID, Wi-Fi key, or router admin password.
+- Locks LTE Band 3 (1800 MHz), selects the External antenna, and reads live
   signal values.
-- If the router drops while its radio restarts, the app polls
-  `api/webserver/SesTokInfo` every 1.5 seconds for up to 35 seconds, refreshes
-  the token, shows the reconnect banner, and resumes Auto Setup.
-- The phone process is bound to the router's Wi-Fi network so Android does not
-  route `192.168.8.1` over mobile data.
+- Reconnect handling: if the router drops while its radio restarts, the app
+  polls for up to 35 seconds, refreshes its token, shows a banner, and resumes
+  Auto Setup.
+- Binds the app process to the router's Wi-Fi network so Android does not route
+  router traffic over mobile data.
 - Router address and admin password can be changed in the in-app settings.
   Reboot is available from settings with confirmation.
+
+## Quick Start
+
+1. Download `dist\B525-Mobile.apk`.
+2. Allow installation from unknown sources when prompted.
+3. Connect the phone to the router's Wi-Fi network.
+4. Open the app. Auto Setup starts automatically.
 
 ## Build
 
@@ -64,6 +60,6 @@ The prebuilt copy lives in the repository's `dist\` folder.
 ## Notes
 
 - Huawei routers limit repeated admin sign-ins. The app keeps one session and
-  handles lockout code `108010` by pausing retries.
-- The reboot endpoint is implemented but was not verified against the live
-  router during development.
+  pauses retries when the router reports a lockout.
+- The reboot endpoint is implemented but has not been verified against every
+  firmware version.
