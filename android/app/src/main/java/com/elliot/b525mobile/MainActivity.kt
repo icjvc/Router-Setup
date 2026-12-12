@@ -2,15 +2,21 @@ package com.elliot.b525mobile
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.DownloadManager
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.provider.Settings
 import android.util.Log
 import android.view.View
@@ -25,6 +31,9 @@ import android.widget.FrameLayout
 import com.chaquo.python.PyObject
 import com.chaquo.python.Python
 import org.json.JSONObject
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -43,13 +52,25 @@ class MainActivity : Activity() {
         private const val TAG = "B525Mobile"
         private const val ASSET_URL = "file:///android_asset/www/index.html"
         private const val BG_COLOR = "#161B17"
+        private const val UPDATE_API =
+            "https://api.github.com/repos/icjvc/Router-Setup/releases/latest"
+        private const val RELEASES_URL =
+            "https://github.com/icjvc/Router-Setup/releases/latest"
+        private const val APK_ASSET_NAME = "B525-Mobile.apk"
     }
 
     private lateinit var webView: WebView
     private lateinit var connectivityManager: ConnectivityManager
+    private lateinit var downloadManager: DownloadManager
     private val executor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "b525-python").apply { isDaemon = true }
     }
+    private val updateExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "b525-update").apply { isDaemon = true }
+    }
+    private val updateCheckRunning = AtomicBoolean(false)
+    private var updateDownloadId = -1L
+    private var downloadReceiverRegistered = false
 
     @Volatile private var bridgeModule: PyObject? = null
     @Volatile private var pythonReady = false
@@ -94,13 +115,26 @@ class MainActivity : Activity() {
         }
     }
 
+    private val downloadReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != DownloadManager.ACTION_DOWNLOAD_COMPLETE) return
+            val id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L)
+            if (id <= 0L || id != updateDownloadId) return
+            handleDownloadComplete(id)
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
+    @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.setBackgroundDrawable(ColorDrawable(Color.parseColor(BG_COLOR)))
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        window.statusBarColor = Color.parseColor(BG_COLOR)
+        window.navigationBarColor = Color.parseColor(BG_COLOR)
 
         connectivityManager = getSystemService(ConnectivityManager::class.java)
+        downloadManager = getSystemService(DownloadManager::class.java)
         bindExistingWifi()
 
         val root = FrameLayout(this).apply { setBackgroundColor(Color.parseColor(BG_COLOR)) }
@@ -146,7 +180,7 @@ class MainActivity : Activity() {
             ),
         )
         setContentView(root)
-        applyInsets(root)
+        applySystemBarInsets(root)
 
         // Initialize Python before the page's first bridge call. The executor is
         // single-threaded, so every call is queued behind this safely.
@@ -156,19 +190,23 @@ class MainActivity : Activity() {
         webView.loadUrl(ASSET_URL)
     }
 
-    private fun applyInsets(root: FrameLayout) {
+    @Suppress("DEPRECATION")
+    private fun applySystemBarInsets(root: FrameLayout) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            // On older releases the platform's fitSystemWindows behavior keeps
-            // the WebView clear of the status and navigation bars.
+            // Android 10 and older already lay the content out below the
+            // system bars, so no manual inset padding is needed.
             return
         }
+        // Android 15 enforces edge-to-edge for targetSdk 35, so the insets are
+        // applied to the root container. This keeps the whole WebView (and its
+        // top bar) below the status bar instead of relying on WebView padding.
         window.setDecorFitsSystemWindows(false)
-        root.setOnApplyWindowInsetsListener { _, insets ->
+        root.setOnApplyWindowInsetsListener { view, insets ->
             val bars = insets.getInsets(
                 WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
             )
             val ime = insets.getInsets(WindowInsets.Type.ime())
-            webView.setPadding(
+            view.setPadding(
                 bars.left,
                 bars.top,
                 bars.right,
@@ -176,6 +214,7 @@ class MainActivity : Activity() {
             )
             insets
         }
+        root.requestApplyInsets()
     }
 
     private fun initializePython() {
@@ -346,6 +385,398 @@ class MainActivity : Activity() {
         }
     }
 
+    // ---------------------------------------------------------------- app updates
+
+    @JavascriptInterface
+    fun appVersion(): String = BuildConfig.VERSION_NAME
+
+    @JavascriptInterface
+    fun checkForUpdates(silent: Boolean) {
+        if (!updateCheckRunning.compareAndSet(false, true)) return
+        updateExecutor.execute { runUpdateCheck(silent) }
+    }
+
+    private fun runUpdateCheck(silent: Boolean) {
+        val result = JSONObject()
+            .put("silent", silent)
+            .put("current", BuildConfig.VERSION_NAME)
+        var connection: HttpURLConnection? = null
+        try {
+            val network = findInternetNetwork()
+            if (network == null) {
+                result.put("ok", false)
+                result.put("errorKind", "offline")
+                result.put(
+                    "message",
+                    "No internet connection is available. Connect to mobile data or a " +
+                        "Wi-Fi network with internet, then try again.",
+                )
+                result.put("releaseUrl", RELEASES_URL)
+            } else {
+                connection = network.openConnection(URL(UPDATE_API)) as HttpURLConnection
+                connection.requestMethod = "GET"
+                connection.connectTimeout = 10000
+                connection.readTimeout = 15000
+                connection.setRequestProperty("Accept", "application/vnd.github+json")
+                connection.setRequestProperty(
+                    "User-Agent",
+                    "B525-Mobile/${BuildConfig.VERSION_NAME}",
+                )
+                val status = connection.responseCode
+                when {
+                    status == HttpURLConnection.HTTP_NOT_FOUND -> {
+                        result.put("ok", false)
+                        result.put("errorKind", "private")
+                        result.put(
+                            "message",
+                            "Update check is unavailable. The GitHub repository is private " +
+                                "or the release was not found. Open the release page in a " +
+                                "signed-in browser.",
+                        )
+                        result.put("releaseUrl", RELEASES_URL)
+                    }
+
+                    status == 403 || status == 429 -> {
+                        result.put("ok", false)
+                        result.put("errorKind", "rate_limit")
+                        result.put(
+                            "message",
+                            "GitHub is temporarily limiting update checks. Try again later.",
+                        )
+                        result.put("releaseUrl", RELEASES_URL)
+                    }
+
+                    status != HttpURLConnection.HTTP_OK -> {
+                        result.put("ok", false)
+                        result.put("errorKind", "http")
+                        result.put(
+                            "message",
+                            "GitHub returned an unexpected response ($status). Try again later.",
+                        )
+                        result.put("releaseUrl", RELEASES_URL)
+                    }
+
+                    else -> {
+                        val body = connection.inputStream
+                            .bufferedReader(Charsets.UTF_8)
+                            .use { it.readText() }
+                        val release = JSONObject(body)
+                        val tag = release.optString("tag_name").trim()
+                        check(tag.isNotEmpty()) {
+                            "The latest GitHub release did not include a version tag."
+                        }
+                        val latestVersion = normalizeVersion(tag)
+                        val currentVersion = normalizeVersion(BuildConfig.VERSION_NAME)
+                        val available = compareVersions(latestVersion, currentVersion) > 0
+                        val releaseUrl = release.optString("html_url").ifBlank { RELEASES_URL }
+                        var apkUrl = ""
+                        val assets = release.optJSONArray("assets")
+                        if (assets != null) {
+                            for (index in 0 until assets.length()) {
+                                val asset = assets.optJSONObject(index) ?: continue
+                                if (asset.optString("name") == APK_ASSET_NAME) {
+                                    apkUrl = asset.optString("browser_download_url")
+                                    break
+                                }
+                            }
+                        }
+                        result.put("ok", true)
+                        result.put("available", available)
+                        result.put("latest", tag)
+                        result.put("latestVersion", latestVersion)
+                        result.put("current", BuildConfig.VERSION_NAME)
+                        result.put("url", apkUrl)
+                        result.put("releaseUrl", releaseUrl)
+                        result.put(
+                            "message",
+                            if (available) {
+                                "B525 Mobile $tag is available. " +
+                                    "You have v${BuildConfig.VERSION_NAME}."
+                            } else {
+                                "B525 Mobile is up to date " +
+                                    "(v${BuildConfig.VERSION_NAME})."
+                            },
+                        )
+                    }
+                }
+            }
+        } catch (error: Exception) {
+            result.put("ok", false)
+            result.put("errorKind", "offline")
+            result.put(
+                "message",
+                "Could not check for updates. The phone may be offline or the GitHub " +
+                    "repository may be private.",
+            )
+            result.put("releaseUrl", RELEASES_URL)
+            Log.w(TAG, "Update check failed", error)
+        } finally {
+            connection?.disconnect()
+            updateCheckRunning.set(false)
+        }
+        notifyUpdateResult(result)
+    }
+
+    private fun normalizeVersion(value: String): String {
+        val trimmed = value.trim().removePrefix("v").removePrefix("V")
+        return trimmed.takeWhile { it.isDigit() || it == '.' }.trimEnd('.')
+    }
+
+    private fun compareVersions(left: String, right: String): Int {
+        val leftParts = left.split('.').map { it.toIntOrNull() ?: 0 }
+        val rightParts = right.split('.').map { it.toIntOrNull() ?: 0 }
+        val size = maxOf(leftParts.size, rightParts.size)
+        for (index in 0 until size) {
+            val leftPart = leftParts.getOrElse(index) { 0 }
+            val rightPart = rightParts.getOrElse(index) { 0 }
+            if (leftPart != rightPart) return leftPart.compareTo(rightPart)
+        }
+        return 0
+    }
+
+    @Suppress("DEPRECATION")
+    private fun findInternetNetwork(): Network? {
+        var wifiValidated: Network? = null
+        var anyValidated: Network? = null
+        var cellularInternet: Network? = null
+        var wifiInternet: Network? = null
+        var anyInternet: Network? = null
+        try {
+            for (network in connectivityManager.allNetworks) {
+                val capabilities = connectivityManager.getNetworkCapabilities(network) ?: continue
+                if (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                    continue
+                }
+                val isWifi = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                val isValidated =
+                    capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                if (isValidated) {
+                    if (isWifi && wifiValidated == null) wifiValidated = network
+                    if (anyValidated == null) anyValidated = network
+                } else {
+                    // Prefer cellular over an unvalidated Wi-Fi network: the app
+                    // is normally bound to the router's Wi-Fi, which may have no
+                    // internet while mobile data does.
+                    if (!isWifi && cellularInternet == null) cellularInternet = network
+                    if (isWifi && wifiInternet == null) wifiInternet = network
+                    if (anyInternet == null) anyInternet = network
+                }
+            }
+        } catch (error: Exception) {
+            Log.w(TAG, "Could not inspect internet networks", error)
+        }
+        return wifiValidated ?: anyValidated ?: cellularInternet ?: wifiInternet ?: anyInternet
+    }
+
+    private fun notifyUpdateResult(result: JSONObject) {
+        runOnUiThread {
+            if (isFinishing || isDestroyed || !::webView.isInitialized) return@runOnUiThread
+            val quoted = JSONObject.quote(result.toString())
+            webView.evaluateJavascript(
+                "window.__updateState && window.__updateState(JSON.parse($quoted));",
+                null,
+            )
+        }
+    }
+
+    @JavascriptInterface
+    fun downloadUpdate(url: String, version: String) {
+        runOnUiThread { startUpdateDownload(url, version) }
+    }
+
+    private fun startUpdateDownload(url: String, version: String) {
+        val parsed = Uri.parse(url)
+        val host = parsed.host.orEmpty()
+        val allowedHost =
+            host == "github.com" ||
+                host.endsWith(".github.com") ||
+                host.endsWith(".githubusercontent.com")
+        if (parsed.scheme != "https" || !allowedHost) {
+            notifyDownload("error", "The update download link is not valid.")
+            return
+        }
+        if (findInternetNetwork() == null) {
+            notifyDownload("error", "No internet connection is available for the update download.")
+            return
+        }
+        if (!packageManager.canRequestPackageInstalls()) {
+            notifyDownload(
+                "error",
+                "Allow installs from B525 Mobile in Settings, then tap Download & Install again.",
+            )
+            openInstallPermissionSettings()
+            return
+        }
+
+        val safeVersion = version.replace(Regex("[^A-Za-z0-9._-]"), "")
+            .take(24)
+            .ifBlank { "latest" }
+        val fileName = "B525-Mobile-$safeVersion.apk"
+        try {
+            val directory = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+            if (directory != null) {
+                val existing = File(directory, fileName)
+                if (existing.exists()) existing.delete()
+            }
+            registerDownloadReceiver()
+            val request = DownloadManager.Request(parsed)
+                .setTitle("B525 Mobile update")
+                .setDescription("Downloading $version...")
+                .setMimeType("application/vnd.android.package-archive")
+                .setNotificationVisibility(
+                    DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED,
+                )
+                .setAllowedOverMetered(true)
+                .setAllowedOverRoaming(false)
+                .setDestinationInExternalFilesDir(
+                    this,
+                    Environment.DIRECTORY_DOWNLOADS,
+                    fileName,
+                )
+            updateDownloadId = downloadManager.enqueue(request)
+            notifyDownload("started", "Downloading B525 Mobile $version...")
+        } catch (error: Exception) {
+            Log.e(TAG, "Could not start the update download", error)
+            unregisterDownloadReceiver()
+            notifyDownload(
+                "error",
+                "Could not start the update download. Try the release page instead.",
+            )
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun registerDownloadReceiver() {
+        if (downloadReceiverRegistered) return
+        val filter = IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(downloadReceiver, filter, Context.RECEIVER_EXPORTED)
+        } else {
+            registerReceiver(downloadReceiver, filter)
+        }
+        downloadReceiverRegistered = true
+    }
+
+    private fun unregisterDownloadReceiver() {
+        if (!downloadReceiverRegistered) return
+        try {
+            unregisterReceiver(downloadReceiver)
+        } catch (error: Exception) {
+            Log.w(TAG, "Could not unregister the download receiver", error)
+        }
+        downloadReceiverRegistered = false
+    }
+
+    private fun handleDownloadComplete(id: Long) {
+        var status = DownloadManager.STATUS_FAILED
+        var reason = -1
+        var uri: Uri? = null
+        try {
+            downloadManager.query(DownloadManager.Query().setFilterById(id)).use { cursor ->
+                if (cursor.moveToFirst()) {
+                    status = cursor.getInt(
+                        cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS),
+                    )
+                    reason = cursor.getInt(
+                        cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON),
+                    )
+                    if (status == DownloadManager.STATUS_SUCCESSFUL) {
+                        uri = downloadManager.getUriForDownloadedFile(id)
+                    }
+                }
+            }
+        } catch (error: Exception) {
+            Log.w(TAG, "Could not read the update download", error)
+        }
+        unregisterDownloadReceiver()
+        updateDownloadId = -1L
+        if (status == DownloadManager.STATUS_SUCCESSFUL && uri != null) {
+            notifyDownload("complete", "Download complete. Opening the installer...")
+            installUpdate(uri)
+        } else {
+            notifyDownload(
+                "error",
+                "The update download failed (code $reason). Try again or use the release page.",
+            )
+        }
+    }
+
+    private fun installUpdate(uri: Uri) {
+        if (!packageManager.canRequestPackageInstalls()) {
+            notifyDownload(
+                "error",
+                "Allow installs from B525 Mobile in Settings, then tap Download & Install again.",
+            )
+            openInstallPermissionSettings()
+            return
+        }
+        try {
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(intent)
+        } catch (error: Exception) {
+            Log.e(TAG, "Could not open the package installer", error)
+            notifyDownload(
+                "error",
+                "Could not open the package installer. Open the downloaded APK from " +
+                    "your Downloads notification.",
+            )
+        }
+    }
+
+    private fun openInstallPermissionSettings() {
+        try {
+            startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:$packageName"),
+                ),
+            )
+        } catch (error: Exception) {
+            try {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:$packageName"),
+                    ),
+                )
+            } catch (fallback: Exception) {
+                Log.w(TAG, "Could not open install permission settings", fallback)
+            }
+        }
+    }
+
+    private fun notifyDownload(state: String, message: String) {
+        runOnUiThread {
+            if (isFinishing || isDestroyed || !::webView.isInitialized) return@runOnUiThread
+            val payload = JSONObject().put("state", state).put("message", message)
+            val quoted = JSONObject.quote(payload.toString())
+            webView.evaluateJavascript(
+                "window.__downloadState && window.__downloadState(JSON.parse($quoted));",
+                null,
+            )
+        }
+    }
+
+    @JavascriptInterface
+    fun openReleasePage(url: String) {
+        val target = url.ifBlank { RELEASES_URL }
+        val parsed = Uri.parse(target)
+        if (parsed.scheme != "https" || parsed.host != "github.com") return
+        runOnUiThread {
+            try {
+                startActivity(
+                    Intent(Intent.ACTION_VIEW, parsed)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+            } catch (error: Exception) {
+                Log.w(TAG, "Could not open the release page", error)
+            }
+        }
+    }
+
     private fun notifyPaused() {
         if (!pageLoaded) return
         webView.evaluateJavascript("window.__appPaused && window.__appPaused();", null)
@@ -381,10 +812,12 @@ class MainActivity : Activity() {
             }
         }
         connectivityManager.bindProcessToNetwork(null)
+        unregisterDownloadReceiver()
         requestShutdown()
         webView.removeJavascriptInterface("AndroidBridge")
         webView.destroy()
         executor.shutdown()
+        updateExecutor.shutdownNow()
         super.onDestroy()
     }
 

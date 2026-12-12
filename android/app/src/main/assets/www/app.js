@@ -41,6 +41,9 @@
     actionBusy: false,
     snapshot: null,
     settings: null,
+    appVersion: "",
+    update: null,
+    updateChecking: false,
     bandOptions: [],
     bandDirty: false,
     filters: loadFilters(),
@@ -314,6 +317,9 @@
 
     state.pythonReady = true;
     hideSplash();
+    state.appVersion = readAppVersion();
+    updateVersionLabel();
+    requestUpdateCheck(true);
     syncWifiFromNative();
     await waitFor(function () {
       return state.wifiKnown;
@@ -1226,6 +1232,169 @@
     if (ok) startStatusPolling();
   }
 
+  // -------------------------------------------------------------- updates
+  function readAppVersion() {
+    try {
+      if (hasBridge() && typeof window.AndroidBridge.appVersion === "function") {
+        return String(window.AndroidBridge.appVersion() || "");
+      }
+    } catch (error) {
+      // The version label is optional.
+    }
+    return "";
+  }
+
+  function currentVersion() {
+    if (state.update && state.update.current) return String(state.update.current);
+    return state.appVersion || "";
+  }
+
+  function setUpdateStatus(text, kind) {
+    var element = $("updateStatus");
+    if (!element) return;
+    element.textContent = text || "";
+    element.className = "update-status" + (kind ? " " + kind : "");
+  }
+
+  function updateVersionLabel() {
+    var version = currentVersion();
+    setUpdateStatus("B525 Mobile" + (version ? " v" + version : ""), "");
+  }
+
+  function requestUpdateCheck(silent) {
+    var button = $("checkUpdatesBtn");
+    if (state.updateChecking) {
+      if (!silent) {
+        setButtonBusy(button, true, "Checking...", "Check for updates");
+        setUpdateStatus("Checking GitHub releases...", "");
+      }
+      return;
+    }
+    if (!hasBridge() || typeof window.AndroidBridge.checkForUpdates !== "function") {
+      if (!silent) {
+        setUpdateStatus("Update checks are available in the Android app.", "warn");
+      }
+      return;
+    }
+    state.updateChecking = true;
+    if (!silent) {
+      setButtonBusy(button, true, "Checking...", "Check for updates");
+      setUpdateStatus("Checking GitHub releases...", "");
+    }
+    try {
+      window.AndroidBridge.checkForUpdates(!!silent);
+    } catch (error) {
+      state.updateChecking = false;
+      if (!silent) {
+        setButtonBusy(button, false, "Checking...", "Check for updates");
+        setUpdateStatus("Could not start the update check.", "error");
+        toast("Could not start the update check.", "error");
+      }
+    }
+  }
+
+  function renderUpdateUi(silent) {
+    var info = state.update || {};
+    var current = currentVersion();
+    var banner = $("updateBanner");
+    var link = $("openReleasePage");
+    var available = !!(info.ok && info.available);
+
+    banner.classList.toggle("hidden", !available);
+    if (available) {
+      $("updateBannerText").textContent =
+        (info.latest || "A newer version") +
+        " is available. You have v" +
+        (current || "unknown") +
+        ".";
+      setUpdateStatus("Update available: " + (info.latest || "new version"), "ok");
+      if (info.releaseUrl) link.dataset.url = info.releaseUrl;
+      link.classList.add("hidden");
+      if (!silent) {
+        toast("B525 Mobile " + (info.latest || "update") + " is available.", "success");
+      }
+      return;
+    }
+
+    if (info.ok) {
+      setUpdateStatus(
+        "B525 Mobile is up to date" + (current ? " (v" + current + ")" : "") + ".",
+        "ok"
+      );
+      link.classList.add("hidden");
+      if (!silent) toast("B525 Mobile is up to date.", "success");
+      return;
+    }
+
+    setUpdateStatus(
+      info.message ||
+        "Could not check for updates. The repository may be private, or the phone is offline.",
+      "warn"
+    );
+    if (info.releaseUrl) {
+      link.dataset.url = info.releaseUrl;
+      link.classList.remove("hidden");
+    } else {
+      link.classList.add("hidden");
+    }
+    if (!silent) {
+      toast(
+        info.message || "Could not check for updates. The repository may be private or offline.",
+        "warn"
+      );
+    }
+  }
+
+  function downloadUpdate() {
+    var info = state.update || {};
+    if (info.url && hasBridge() && typeof window.AndroidBridge.downloadUpdate === "function") {
+      try {
+        window.AndroidBridge.downloadUpdate(info.url, info.latest || "");
+        setUpdateStatus("Starting update download...", "");
+        return;
+      } catch (error) {
+        toast("Could not start the update download.", "error");
+        return;
+      }
+    }
+    openReleasePage(info.releaseUrl);
+  }
+
+  function openReleasePage(url) {
+    var target =
+      url || $("openReleasePage").dataset.url || "https://github.com/icjvc/Router-Setup/releases/latest";
+    try {
+      if (hasBridge() && typeof window.AndroidBridge.openReleasePage === "function") {
+        window.AndroidBridge.openReleasePage(target);
+        return;
+      }
+    } catch (error) {
+      // Fall through to the browser.
+    }
+    window.open(target, "_blank");
+  }
+
+  window.__updateState = function (info) {
+    state.updateChecking = false;
+    state.update = info && typeof info === "object" ? info : null;
+    setButtonBusy($("checkUpdatesBtn"), false, "Checking...", "Check for updates");
+    renderUpdateUi(!!(info && info.silent));
+  };
+
+  window.__downloadState = function (info) {
+    if (!info) return;
+    if (info.state === "started") {
+      setUpdateStatus(info.message || "Downloading update...", "");
+    } else if (info.state === "complete") {
+      setUpdateStatus("Download complete. Opening the installer...", "ok");
+      toast("Download complete. Opening the installer...", "success");
+    } else {
+      var message = info.message || "The update download failed.";
+      setUpdateStatus(message, "error");
+      toast(message, "error");
+    }
+  };
+
   // -------------------------------------------------------------- settings
   async function openSettings() {
     if (state.setupRunning) {
@@ -1238,6 +1407,8 @@
     }
     hideSettingsError();
     openOverlay($("settingsOverlay"));
+    if (state.update) renderUpdateUi(true);
+    else updateVersionLabel();
     if (state.settings) fillSettings(state.settings);
     if (!state.pythonReady) {
       showSettingsError(state.pythonError || "The router engine is still starting.");
@@ -1668,6 +1839,15 @@
     });
     $("rebootBtn").addEventListener("click", function () {
       rebootRouter();
+    });
+    $("checkUpdatesBtn").addEventListener("click", function () {
+      requestUpdateCheck(false);
+    });
+    $("updateInstallBtn").addEventListener("click", function () {
+      downloadUpdate();
+    });
+    $("openReleasePage").addEventListener("click", function () {
+      openReleasePage(this.dataset.url);
     });
     $("togglePassword").addEventListener("click", function () {
       togglePasswordVisibility();

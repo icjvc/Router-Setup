@@ -53,6 +53,17 @@
           <span id="netBannerText">The router is restarting its radio. Setup will resume automatically.</span>
         </div>
       </div>
+
+      <div class="banner update hidden" id="updateBanner" role="status" aria-live="polite">
+        <div class="banner-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M12 4v11M7 11l5 5 5-5"/><path d="M5 20h14"/></svg>
+        </div>
+        <div class="banner-copy">
+          <strong>Update available</strong>
+          <span id="updateBannerText">A newer version of B525 Mobile is ready.</span>
+        </div>
+        <button class="banner-action" id="updateInstallBtn" type="button">Download &amp; Install</button>
+      </div>
     </div>
   </div>
 
@@ -252,6 +263,10 @@
       <div class="divider"></div>
       <button class="button danger-ghost block" id="rebootBtn" type="button">Reboot router</button>
       <p class="hint center">The router will be offline for about a minute.</p>
+      <div class="divider"></div>
+      <button class="button subtle block" id="checkUpdatesBtn" type="button">Check for updates</button>
+      <div class="update-status" id="updateStatus">B525 Mobile</div>
+      <button class="link-button hidden" id="openReleasePage" type="button">Open release page</button>
     </div>
   </div>
 </div>

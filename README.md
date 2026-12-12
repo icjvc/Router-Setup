@@ -30,6 +30,8 @@ signal, device, band, antenna and DNS controls.
   back to mobile data.
 - Router address and admin password can be changed in the in-app settings;
   reboot is available with confirmation.
+- Built-in update checker with a Download & Install flow for new GitHub
+  releases.
 
 ## Quick Start
 

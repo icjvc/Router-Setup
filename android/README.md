@@ -19,6 +19,8 @@ and embedded Python running through Chaquopy.
   router traffic over mobile data.
 - Router address and admin password can be changed in the in-app settings.
   Reboot is available from settings with confirmation.
+- Built-in update checker for GitHub releases, with a Download & Install flow
+  and a fallback message when the phone is offline.
 
 ## Quick Start
 
