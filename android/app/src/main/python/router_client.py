@@ -48,7 +48,8 @@ ENC_TYPE = "application/x-www-form-urlencoded; charset=UTF-8;enc"
 
 TOKEN_CODES = {"125002", "125003"}
 LOGIN_REQUIRED_CODES = {"100003"}
-WRONG_PASSWORD_CODES = {"108006", "108008"}
+WRONG_PASSWORD_CODES = {"108006", "108007", "108008"}
+FALLBACK_PASSWORD_CODES = {"108006", "108007"}
 LOCKOUT_CODES = {"108010"}
 
 DEFAULT_HEADERS = {
@@ -649,50 +650,65 @@ class B525Client:
         self.state = _children_dict(root)
         return self.state
 
-    def _probe_login_page(self) -> str:
-        """Return the landing URL, Location header, and JS redirect targets."""
-        parts: list[str] = []
+    def _probe_quicksetup(self) -> bool:
+        """Return True when the router serves quicksetup.html directly.
+
+        The landing page redirects to quicksetup.html from an external script,
+        so probing ``/`` never sees it.  Requesting the page directly returns
+        status 200 without a redirect to home.html on a factory-fresh router.
+        """
         try:
             if self.session is None:
                 self._creating_session()
             assert self.session is not None
             with self._http_lock:
                 response = self.session.get(
-                    self._url("/"),
+                    self._url("html/quicksetup.html"),
                     timeout=self.timeout,
-                    allow_redirects=True,
+                    allow_redirects=False,
                 )
-            body = response.text or ""
-            parts.extend(
-                [
-                    str(response.url or ""),
-                    str(response.headers.get("Location") or ""),
-                ]
-            )
-            # requests cannot follow relative or JavaScript redirects, so
-            # extract their targets from the page/script text.
-            for pattern in (
-                r"(?:window\.)?location(?:\.href)?\s*=\s*['\"]([^'\"]+)['\"]",
-                r"location\.replace\(\s*['\"]([^'\"]+)['\"]",
-                r"url\s*=\s*['\"]([^'\"]*?(?:quicksetup|home)\.html[^'\"]*)['\"]",
-            ):
-                parts.extend(re.findall(pattern, body, re.IGNORECASE))
         except requests.RequestException:
-            pass
-        return " ".join(parts).lower()
+            return False
+        location = str(response.headers.get("Location") or "").lower()
+        if response.status_code != 200 or "home.html" in location:
+            return False
+        return "quicksetup" in (response.text or "").lower()
+
+    def _probe_firstlogin(self) -> bool | None:
+        """Return the router's ``firstlogin`` flag, or None when unavailable."""
+        try:
+            if self.session is None:
+                self._creating_session()
+            assert self.session is not None
+            with self._http_lock:
+                response = self.session.get(
+                    self._url("api/user/state-login"),
+                    timeout=self.timeout,
+                    allow_redirects=False,
+                )
+        except requests.RequestException:
+            return None
+        try:
+            root = _parse_xml(response.text)
+        except RouterError:
+            return None
+        value = _find_text(root, "firstlogin")
+        if value == "1":
+            return True
+        if value == "0":
+            return False
+        return None
 
     def detect_password(self) -> str:
-        """Return the single password implied by the landing URL.
+        """Return the password to try first.
 
-        This firmware reports ``<firstlogin>1</firstlogin>`` even after it is
-        configured, so firstlogin is ignored completely.  Only
-        ``quicksetup.html`` in the landing URL/redirect target means factory
-        reset (``admin``); every other result, including ``home.html``, is
-        treated as configured (``admin1234``).  Exactly one password is ever
-        returned, so there is no second attempt and no lockout burn.
+        ``admin`` is selected when ``html/quicksetup.html`` is served directly
+        (status 200 without a redirect to home.html) or when
+        ``api/user/state-login`` reports ``<firstlogin>1</firstlogin>``.
+        Otherwise the configured ``admin1234`` is tried first.  ``login()``
+        makes at most one fallback attempt to the other password.
         """
-        haystack = self._probe_login_page()
-        if "quicksetup.html" in haystack:
+        if self._probe_quicksetup() or self._probe_firstlogin() is True:
             return "admin"
         return TARGET_PASSWORD
 
@@ -819,24 +835,24 @@ class B525Client:
     def login(self, candidates: Iterable[str] | None = None) -> str:
         """Reuse a recently cached session, otherwise sign in.
 
-        Before signing in, the landing page and ``state-login`` payload are
-        probed so exactly one password is used: ``admin`` for a factory-fresh
-        router (quicksetup / firstlogin=1) and ``admin1234`` for a configured
-        router (home / firstlogin=0).  The two are never both attempted, which
-        avoids burning login attempts.  A 108010 lockout stops immediately.
+        The quicksetup / ``state-login`` probe picks which password to try
+        first.  If it is rejected with 108006/108007, exactly one fallback is
+        made with the other password and a fresh SesTokInfo.  A 108010 lockout
+        stops immediately, so at most two login attempts ever occur.
         """
         if candidates is None:
             cached_password = self._resume_cached_session()
             if cached_password is not None:
                 return cached_password
-            detected = self.detect_password()
-            wanted = [detected]
+            first = self.detect_password()
+            other = "admin" if first != "admin" else TARGET_PASSWORD
+            wanted = [first, other]
         else:
-            wanted = list(candidates)
+            wanted = list(candidates)[:2]
 
         last_error: Exception | None = None
         last_code: str | None = None
-        for password in wanted:
+        for attempt, password in enumerate(wanted):
             try:
                 self._login_once(password)
                 mode = "SCRAM" if self.scram_supported else "legacy"
@@ -850,14 +866,16 @@ class B525Client:
                     self.password = None
                     self.forget_cached_session()
                     raise
-                self.log("Router rejected a candidate password; trying the next one…")
-                continue
+                if exc.code in FALLBACK_PASSWORD_CODES and attempt < 1:
+                    self.log(
+                        "Router rejected the first password; retrying once with the other default…"
+                    )
+                    continue
+                raise
             except RouterError as exc:
                 last_error = exc
                 last_code = exc.code
-                if exc.code in {"NETWORK"}:
-                    raise
-                continue
+                raise
         self.logged_in = False
         self.password = None
         raise AuthError(
