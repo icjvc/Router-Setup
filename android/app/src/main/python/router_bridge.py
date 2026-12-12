@@ -46,13 +46,82 @@ RECONNECT_POLL = 1.5
 SETUP_STEPS = (
     ("login", "Sign in to router"),
     ("check", "Check router configuration"),
-    ("band", "Lock LTE Band 3 (1800 MHz)"),
-    ("antenna", "Set external antenna"),
+    ("band", "Lock selected LTE band"),
+    ("antenna", "Set preferred antenna"),
+    ("dns", "Apply preferred DNS"),
     ("signal", "Read signal quality"),
 )
 
+DEFAULT_BAND_LABEL = "LTE FDD 1800 (B3)"
+DEFAULT_ANTENNA = "External"
+DEFAULT_DNS = "Auto (ISP)"
+DEFAULT_AUTO_SETUP_PRESET = {"band": DEFAULT_BAND_LABEL, "antenna": DEFAULT_ANTENNA, "dns": DEFAULT_DNS}
+
+_PRESET_DNS_TO_CLIENT = {
+    "Cloudflare (1.1.1.1)": "Cloudflare DNS",
+    "Google (8.8.8.8)": "Google DNS",
+}
+_BAND_OPTIONS_BY_CODE = {option["code"]: option for option in BAND_OPTIONS}
+_ANTENNA_VALUE_BY_LABEL = {label: value for label, value in ANTENNA_OPTIONS}
+
 _state_lock = threading.RLock()
 _job_lock = threading.RLock()
+
+_preset: dict[str, str] | None = None
+
+
+def _resolve_preset(preset: Any) -> dict[str, str]:
+    if not isinstance(preset, dict):
+        return dict(DEFAULT_AUTO_SETUP_PRESET)
+    band = str(preset.get("band") or DEFAULT_BAND_LABEL)
+    antenna = str(preset.get("antenna") or DEFAULT_ANTENNA)
+    dns = str(preset.get("dns") or DEFAULT_DNS)
+    return {"band": band, "antenna": antenna, "dns": dns}
+
+
+def _band_code(band: str) -> str:
+    for option in BAND_OPTIONS:
+        if option["label"] == band or str(option["code"]) == str(band):
+            return str(option["code"])
+    low = str(band or "").lower()
+    for option in BAND_OPTIONS:
+        if low and (low in str(option.get("label", "")).lower() or str(option.get("label", "")).lower() in low):
+            return str(option["code"])
+    if "1800" in low or "band 3" in low or "(b3)" in low:
+        return "07"
+    return "07"
+
+
+def _antenna_value(antenna: str) -> int:
+    for label, value in ANTENNA_OPTIONS:
+        if label == antenna:
+            return value
+    return _ANTENNA_VALUE_BY_LABEL[DEFAULT_ANTENNA]
+
+
+def _dns_provider(dns: str) -> str:
+    for label, _manual, _primary, _secondary in DNS_OPTIONS:
+        if label == dns:
+            return label
+    return _PRESET_DNS_TO_CLIENT.get(dns, DEFAULT_DNS)
+
+
+def _band_number(code: str) -> int | None:
+    option = _BAND_OPTIONS_BY_CODE.get(code)
+    if not option:
+        return None
+    label = str(option.get("label") or "")
+    marker = label.find("(B")
+    if marker < 0:
+        return None
+    rest = label[marker + 3:]
+    end = rest.find(")")
+    if end < 0:
+        return None
+    try:
+        return int(rest[:end])
+    except ValueError:
+        return None
 
 _files_dir = ""
 _settings: dict[str, str] = {
@@ -310,7 +379,6 @@ def _new_job() -> dict[str, Any]:
                 "id": step_id,
                 "title": title,
                 "state": "pending",
-                "detail": "",
             }
             for step_id, title in SETUP_STEPS
         ],
@@ -329,13 +397,11 @@ def _job_set(**changes: Any) -> None:
         _job.update(changes)
 
 
-def _job_step(step_id: str, state: str, detail: str | None = None) -> None:
+def _job_step(step_id: str, state: str) -> None:
     with _job_lock:
         for index, step in enumerate(_job.get("steps", [])):
             if step.get("id") == step_id:
                 step["state"] = state
-                if detail is not None:
-                    step["detail"] = detail
                 _job["current"] = step_id
                 if state == "running":
                     _job["progress"] = max(_job.get("progress", 0), int(index * 20))
@@ -356,12 +422,19 @@ def _job_reconnecting(message: str) -> None:
             if step.get("id") == _job.get("current"):
                 if step.get("state") not in {"done", "error"}:
                     step["state"] = "reconnecting"
-                    step["detail"] = message
                 break
 
 
 def _setup_start(_payload: dict[str, Any] | None = None) -> dict[str, Any]:
-    global _job, _job_thread
+    global _job, _job_thread, _preset
+    preset: dict[str, str] | None = None
+    if _payload and isinstance(_payload, dict):
+        candidate = _payload.get("preset")
+        if isinstance(candidate, dict):
+            preset = _resolve_preset(candidate)
+    if preset is None:
+        preset = dict(DEFAULT_AUTO_SETUP_PRESET)
+    _preset = preset
     with _job_lock:
         if _job.get("running"):
             return _job_copy()
@@ -384,11 +457,13 @@ def _setup_start(_payload: dict[str, Any] | None = None) -> dict[str, Any]:
 
 
 def _run_setup() -> None:
+    preset = _preset or dict(DEFAULT_AUTO_SETUP_PRESET)
     try:
         _run_step("login", _setup_login)
         _run_step("check", _setup_check)
-        _run_step("band", _setup_band)
-        _run_step("antenna", _setup_antenna)
+        _run_step("band", lambda: _setup_band(preset))
+        _run_step("antenna", lambda: _setup_antenna(preset))
+        _run_step("dns", lambda: _setup_dns(preset))
         _run_step("signal", _setup_signal)
         with _job_lock:
             _job.update(
@@ -430,7 +505,6 @@ def _run_setup() -> None:
             for step in _job.get("steps", []):
                 if step.get("id") == _job.get("current"):
                     step["state"] = "error"
-                    step["detail"] = exc.message
     except Exception as exc:  # defensive: never lose the reason in the UI
         LOG.exception("Unexpected auto setup failure")
         with _job_lock:
@@ -447,16 +521,15 @@ def _run_setup() -> None:
             for step in _job.get("steps", []):
                 if step.get("id") == _job.get("current"):
                     step["state"] = "error"
-                    step["detail"] = f"Unexpected error: {exc}"
 
 
-def _run_step(step_id: str, function: Callable[[], str]) -> None:
-    _job_step(step_id, "running", "Working...")
+def _run_step(step_id: str, function: Callable[[], Any]) -> None:
+    _job_step(step_id, "running")
     _job_message("Working...")
     with _state_lock:
         detail = _execute_with_reconnect(function, cancellable=True)
-    _job_step(step_id, "done", detail)
-    _job_message(detail)
+    _job_step(step_id, "done")
+    _job_message(detail or "Done.")
 
 
 def _setup_login() -> str:
@@ -483,36 +556,57 @@ def _setup_check() -> str:
     return f"{model} is configured. Mobile setup leaves Wi-Fi and the admin password unchanged."
 
 
-def _setup_band() -> str:
+def _setup_band(preset: dict[str, Any] | None = None) -> str:
     client = _ensure_login()
-    result = client.set_band_3()
+    preset = _resolve_preset(preset)
+    band_label = preset["band"]
+    code = _band_code(band_label)
+    option = _BAND_OPTIONS_BY_CODE.get(code) or {}
+    label = str(option.get("label") or band_label)
+    result = client.set_net_mode(code)
     applied = bool(result.get("applied"))
+    band_number = _band_number(code)
     serving = None
-    try:
-        signal = client.wait_for_band(3, timeout=12.0)
-        serving = (signal or {}).get("band")
-    except RouterError:
-        pass
-    if serving == 3:
-        return "Band 3 (1800 MHz) locked and confirmed as the serving band."
+    if band_number is not None:
+        try:
+            signal = client.wait_for_band(band_number, timeout=12.0)
+            serving = (signal or {}).get("band")
+        except RouterError:
+            pass
+    if serving == band_number:
+        return f"{label} locked and confirmed as the serving band."
     if serving:
         return (
-            "Band 3 (1800 MHz) locked. The current cell reports "
+            f"{label} locked. The current cell reports "
             f"band B{serving}; coverage depends on the network."
         )
     if applied:
-        return "Band 3 (1800 MHz) locked. Waiting for the serving cell."
-    return "Band 3 was already configured."
+        return f"{label} locked. Waiting for the serving cell."
+    return f"{label} was already configured."
 
 
-def _setup_antenna() -> str:
+def _setup_antenna(preset: dict[str, Any] | None = None) -> str:
     client = _ensure_login()
-    result = client.set_antenna_external()
+    preset = _resolve_preset(preset)
+    antenna = preset["antenna"]
+    value = _antenna_value(antenna)
+    result = client.set_antenna_type(value)
     if result.get("external") is True:
-        return "External antenna confirmed on both ports."
+        return f"{antenna} antenna confirmed on both ports."
     if result.get("applied"):
-        return "External antenna mode applied."
-    return "External antenna was already configured."
+        return f"{antenna} antenna mode applied."
+    return f"{antenna} antenna was already configured."
+
+
+def _setup_dns(preset: dict[str, Any] | None = None) -> str:
+    client = _ensure_login()
+    preset = _resolve_preset(preset)
+    dns_label = preset["dns"]
+    provider = _dns_provider(dns_label)
+    result = client.set_dns(provider)
+    if result.get("applied"):
+        return f"{dns_label} applied."
+    return f"{dns_label} was already configured."
 
 
 def _setup_signal() -> str:

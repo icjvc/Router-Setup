@@ -4,21 +4,27 @@
   var SETUP_STEPS = [
     { id: "login", title: "Sign in to router" },
     { id: "check", title: "Check router configuration" },
-    { id: "band", title: "Lock LTE Band 3 (1800 MHz)" },
-    { id: "antenna", title: "Set external antenna" },
+    { id: "band", title: "Lock selected LTE band" },
+    { id: "antenna", title: "Set preferred antenna" },
+    { id: "dns", title: "Apply preferred DNS" },
     { id: "signal", title: "Read signal quality" }
   ];
 
   var POLL_INTERVAL = 6000;
   var SNAPSHOT_TIMEOUT = 95000;
   var FILTER_KEY = "b525.deviceFilters";
+  var PRESET_KEY = "b525.autoSetupPreset";
+  var DEFAULT_BAND_LABEL = "LTE FDD 1800 (B3)";
+  var DEFAULT_ANTENNA = "External";
+  var DEFAULT_DNS = "Auto (ISP)";
+  var ANTENNA_PRESET_OPTIONS = ["External", "Internal", "Auto", "Mix"];
+  var DNS_PRESET_OPTIONS = ["Auto (ISP)", "Cloudflare (1.1.1.1)", "Google (8.8.8.8)"];
 
   var state = {
     isDomReady: false,
     pythonReady: false,
     pythonError: null,
     booted: false,
-    bootAutoPending: false,
     setupStarted: false,
     setupRunning: false,
     cancelling: false,
@@ -117,6 +123,55 @@
     } catch (error) {
       // Ignore storage failures.
     }
+  }
+
+  // -------------------------------------------------------------- auto setup preset
+  function defaultAutoSetupPreset() {
+    return { band: DEFAULT_BAND_LABEL, antenna: DEFAULT_ANTENNA, dns: DEFAULT_DNS };
+  }
+
+  function loadAutoSetupPreset() {
+    var preset = defaultAutoSetupPreset();
+    try {
+      var raw = localStorage.getItem(PRESET_KEY);
+      if (raw) {
+        var parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") {
+          if (typeof parsed.band === "string" && parsed.band) preset.band = parsed.band;
+          if (typeof parsed.antenna === "string" && parsed.antenna) preset.antenna = parsed.antenna;
+          if (typeof parsed.dns === "string" && parsed.dns) preset.dns = parsed.dns;
+        }
+      }
+    } catch (error) {
+      // Ignore invalid stored presets.
+    }
+    return preset;
+  }
+
+  function saveAutoSetupPreset(preset) {
+    try {
+      localStorage.setItem(
+        PRESET_KEY,
+        JSON.stringify({ band: preset.band, antenna: preset.antenna, dns: preset.dns })
+      );
+    } catch (error) {
+      // Ignore storage failures.
+    }
+  }
+
+  function bandOptionEntries() {
+    var entries = [];
+    var seen = {};
+    (state.bandOptions || []).forEach(function (option) {
+      var label = option.label || option.code;
+      if (seen[label]) return;
+      seen[label] = true;
+      entries.push({ label: label, value: label });
+    });
+    if (!seen[DEFAULT_BAND_LABEL]) {
+      entries.unshift({ label: DEFAULT_BAND_LABEL, value: DEFAULT_BAND_LABEL });
+    }
+    return entries;
   }
 
   // -------------------------------------------------------------- bridge calls
@@ -232,11 +287,6 @@
       updateConnectionPill();
       return;
     }
-    if (state.booted && !state.setupStarted && state.bootAutoPending && !state.actionBusy) {
-      state.bootAutoPending = false;
-      startSetup(true);
-      return;
-    }
     if (wasKnown && !wasConnected && state.booted) {
       toast("Connected to the router's Wi-Fi.", "success");
     }
@@ -269,6 +319,8 @@
       settleConfirm(false);
     } else if ($("settingsOverlay").classList.contains("open")) {
       closeSettings();
+    } else if ($("presetOverlay").classList.contains("open")) {
+      closePreset();
     }
   };
 
@@ -327,15 +379,14 @@
     state.booted = true;
     updateSetupButtons();
     updateConnectionPill();
-
-    if (state.wifiKnown && !state.wifiConnected) {
-      state.bootAutoPending = true;
-      setSetupIdleMessage("Connect to the router's Wi-Fi to start Auto Setup.");
-      renderWifiUi();
-      return;
+    if (state.wifiConnected) {
+      refreshSnapshot({ quiet: true }).then(function (ok) {
+        if (ok) startStatusPolling();
+        else startStatusPolling();
+      });
+    } else {
+      setSetupIdleMessage("Connect to the router's Wi-Fi to start.");
     }
-
-    await startSetup(true);
   }
 
   function hideSplash() {
@@ -384,8 +435,7 @@
         return {
           id: step.id,
           title: step.title,
-          state: running && index === 0 ? "running" : "pending",
-          detail: running && index === 0 ? "Working..." : ""
+          state: running && index === 0 ? "running" : "pending"
         };
       })
     };
@@ -393,8 +443,8 @@
 
   function renderStaticSteps() {
     renderSteps(
-      SETUP_STEPS.map(function (step, index) {
-        return { id: step.id, title: step.title, state: index === 0 ? "pending" : "pending", detail: "" };
+      SETUP_STEPS.map(function (step) {
+        return { id: step.id, title: step.title, state: "pending" };
       })
     );
   }
@@ -429,15 +479,6 @@
       title.className = "step-title";
       title.textContent = step.title || (SETUP_STEPS[index] && SETUP_STEPS[index].title) || "Setup step";
       body.appendChild(title);
-
-      var detailText = step.detail || "";
-      if (!detailText && stepState === "running") detailText = "Working...";
-      if (detailText) {
-        var detail = document.createElement("div");
-        detail.className = "step-detail";
-        detail.textContent = detailText;
-        body.appendChild(detail);
-      }
 
       item.appendChild(dot);
       item.appendChild(body);
@@ -515,7 +556,7 @@
     $("setupError").textContent = "";
   }
 
-  async function startSetup(auto) {
+  async function startSetup() {
     if (state.setupRunning || !state.pythonReady) return;
     if (state.actionBusy) {
       toast("Wait for the current router action to finish.", "warn");
@@ -538,7 +579,6 @@
     state.setupStarted = true;
     state.setupRunning = true;
     state.cancelling = false;
-    state.bootAutoPending = false;
     state.setupPollFailures = 0;
     var cancelButton = $("cancelBtn");
     cancelButton.textContent = "Cancel";
@@ -547,12 +587,12 @@
     hideSetupError();
 
     var initial = staticJob(true);
-    initial.message = auto ? "Starting automatic setup..." : "Starting setup...";
+    initial.message = "Starting setup...";
     renderJob(initial);
     updateSetupButtons();
 
     try {
-      var result = await callPython("setup_start", {}, 30000);
+      var result = await callPython("setup_start", { preset: loadAutoSetupPreset() }, 30000);
       if (!result.ok) throw failFrom(result, "Auto Setup could not start.");
       if (result.job) renderJob(result.job);
       scheduleSetupPoll();
@@ -1605,7 +1645,8 @@
   function syncOverlayFlag() {
     var open =
       $("settingsOverlay").classList.contains("open") ||
-      $("confirmOverlay").classList.contains("open");
+      $("confirmOverlay").classList.contains("open") ||
+      $("presetOverlay").classList.contains("open");
     try {
       if (window.AndroidBridge && typeof window.AndroidBridge.setOverlay === "function") {
         window.AndroidBridge.setOverlay(open);
@@ -1636,6 +1677,66 @@
     state.confirmResolver = null;
     closeOverlay($("confirmOverlay"));
     if (resolve) resolve(value);
+  }
+
+  function openPresetEditor() {
+    var preset = loadAutoSetupPreset();
+    var bandSelect = $("presetBand");
+    var bandEntries = bandOptionEntries();
+    bandSelect.innerHTML = "";
+    bandEntries.forEach(function (entry) {
+      var option = document.createElement("option");
+      option.value = entry.value;
+      option.textContent = entry.label;
+      bandSelect.appendChild(option);
+    });
+    var desiredBand = preset.band || DEFAULT_BAND_LABEL;
+    for (var bandIndex = 0; bandIndex < bandSelect.options.length; bandIndex++) {
+      if (bandSelect.options[bandIndex].value === desiredBand) {
+        bandSelect.selectedIndex = bandIndex;
+        break;
+      }
+    }
+    if (bandSelect.selectedIndex === -1) bandSelect.selectedIndex = 0;
+
+    var antennaSelect = $("presetAntenna");
+    antennaSelect.innerHTML = "";
+    ANTENNA_PRESET_OPTIONS.forEach(function (label) {
+      var option = document.createElement("option");
+      option.value = label;
+      option.textContent = label;
+      if (label === (preset.antenna || DEFAULT_ANTENNA)) option.selected = true;
+      antennaSelect.appendChild(option);
+    });
+
+    var dnsSelect = $("presetDns");
+    dnsSelect.innerHTML = "";
+    DNS_PRESET_OPTIONS.forEach(function (label) {
+      var option = document.createElement("option");
+      option.value = label;
+      option.textContent = label;
+      if (label === (preset.dns || DEFAULT_DNS)) option.selected = true;
+      dnsSelect.appendChild(option);
+    });
+
+    openOverlay($("presetOverlay"));
+  }
+
+  function closePreset() {
+    closeOverlay($("presetOverlay"));
+  }
+
+  function savePreset() {
+    var band = $("presetBand").value;
+    var antenna = $("presetAntenna").value;
+    var dns = $("presetDns").value;
+    var preset = {
+      band: band || DEFAULT_BAND_LABEL,
+      antenna: antenna || DEFAULT_ANTENNA,
+      dns: dns || DEFAULT_DNS
+    };
+    saveAutoSetupPreset(preset);
+    closePreset();
   }
 
   // -------------------------------------------------------------- banner / status
@@ -1795,7 +1896,19 @@
   // -------------------------------------------------------------- events
   function bindEvents() {
     $("setupBtn").addEventListener("click", function () {
-      startSetup(false);
+      startSetup();
+    });
+    presetBtn.addEventListener("click", function () {
+      openPresetEditor();
+    });
+    $("presetClose").addEventListener("click", function () {
+      closePreset();
+    });
+    $("presetCancel").addEventListener("click", function () {
+      closePreset();
+    });
+    $("presetSave").addEventListener("click", function () {
+      savePreset();
     });
     $("cancelBtn").addEventListener("click", function () {
       cancelSetup();
@@ -1865,6 +1978,12 @@
     if (settingsBackdrop) {
       settingsBackdrop.addEventListener("click", function () {
         closeSettings();
+      });
+    }
+    var presetBackdrop = document.querySelector('[data-close="preset"]');
+    if (presetBackdrop) {
+      presetBackdrop.addEventListener("click", function () {
+        closePreset();
       });
     }
     $("splashRetry").addEventListener("click", function () {

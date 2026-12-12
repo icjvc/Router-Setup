@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import queue
 import sys
@@ -15,6 +16,7 @@ from flow import SetupFlow
 from router_client import (
     ANTENNA_LABEL_BY_VALUE,
     ANTENNA_OPTIONS,
+    BAND_OPTIONS,
     B525Client,
     DEFAULT_URL,
     DNS_OPTIONS,
@@ -71,12 +73,56 @@ GAUGE_SPECS = [
 
 STEP_TITLES = [
     "Sign in to router",
-    "Apply Quick Setup",
-    "Re-authenticate",
-    "Set LTE band",
-    "Set antenna",
+    "Check router configuration",
+    "Lock selected LTE band",
+    "Set preferred antenna",
+    "Apply preferred DNS",
     "Read signal quality",
 ]
+
+
+PRESET_DIR_NAME = "B525 Auto Setup"
+PRESET_FILENAME = "preset.json"
+
+DEFAULT_PRESET: dict[str, str] = {
+    "band": "LTE FDD 1800 (B3)",
+    "antenna": "External",
+    "dns": "Auto (ISP)",
+}
+
+# Option labels for the gear modal's "Preferred DNS" dropdown.
+GEAR_DNS_OPTIONS = ["Auto (ISP)", "Cloudflare (1.1.1.1)", "Google (8.8.8.8)"]
+
+
+def preset_path() -> str:
+    base = os.environ.get("LOCALAPPDATA") or os.path.expandvars("%LOCALAPPDATA%")
+    if not base:
+        base = os.path.expanduser("~")
+    return os.path.join(base, PRESET_DIR_NAME, PRESET_FILENAME)
+
+
+def load_preset() -> dict[str, str]:
+    """Read the saved Auto Setup preset, falling back to the defaults."""
+    try:
+        with open(preset_path(), "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return dict(DEFAULT_PRESET)
+    if not isinstance(data, dict):
+        return dict(DEFAULT_PRESET)
+    return {
+        "band": str(data.get("band") or DEFAULT_PRESET["band"]),
+        "antenna": str(data.get("antenna") or DEFAULT_PRESET["antenna"]),
+        "dns": str(data.get("dns") or DEFAULT_PRESET["dns"]),
+    }
+
+
+def save_preset(data: dict[str, str]) -> None:
+    path = preset_path()
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(data, handle)
 
 
 def resource_path(relative: str) -> str:
@@ -237,7 +283,6 @@ class StepRow:
     def __init__(self, parent: tk.Misc, number: int, title: str):
         self.state = "pending"
         self.angle = 0
-        self.detail = "Waiting"
         self.frame = tk.Frame(parent, bg=CARD)
         self.frame.pack(fill="x", pady=1)
         self.icon = tk.Canvas(
@@ -255,17 +300,6 @@ class StepRow:
             anchor="w",
         )
         self.title_label.pack(fill="x", pady=(1, 0))
-        self.detail_label = tk.Label(
-            text_frame,
-            text="Waiting",
-            bg=CARD,
-            fg=FAINT,
-            font=("Segoe UI", 8),
-            anchor="w",
-            justify="left",
-            wraplength=470,
-        )
-        self.detail_label.pack(fill="x")
         self._number = number
         self.draw()
 
@@ -274,26 +308,15 @@ class StepRow:
         self.icon.configure(bg=color)
         self.title_label.master.configure(bg=color)  # type: ignore[union-attr]
         self.title_label.configure(bg=color)
-        self.detail_label.configure(bg=color)
 
-    def set_state(self, state: str, detail: str) -> None:
+    def set_state(self, state: str) -> None:
         self.state = state
-        self.detail = detail or ""
-        self.detail_label.configure(text=self.detail)
         active = state == "running"
         self._set_bg(CARD_ACTIVE if active else CARD)
-        if state in ("done", "skipped"):
+        if state in ("done", "skipped", "error", "running"):
             self.title_label.configure(fg=TEXT)
-            self.detail_label.configure(fg="#93B893")
-        elif state == "error":
-            self.title_label.configure(fg=TEXT)
-            self.detail_label.configure(fg="#E8A0A0")
-        elif state == "running":
-            self.title_label.configure(fg=TEXT)
-            self.detail_label.configure(fg=MUTED)
         else:
             self.title_label.configure(fg="#C8C8C8")
-            self.detail_label.configure(fg=FAINT)
         self.draw()
 
     def draw(self) -> None:
@@ -729,7 +752,7 @@ class App:
         ).pack(anchor="w")
         tk.Label(
             left,
-            text=f"Huawei B525s-65a  ·  {DEFAULT_URL.replace('http://', '')}",
+            text=f"Huawei B525s-65a  ?  {DEFAULT_URL.replace('http://', '')}",
             bg=BG,
             fg=MUTED,
             font=("Segoe UI", 8),
@@ -741,6 +764,18 @@ class App:
 
         self.reboot_btn = _button(header, "Reboot", self._reboot, "danger")
         self.reboot_btn.pack(side="right", padx=(8, 0))
+
+        center = tk.Frame(header, bg=BG)
+        center.place(relx=0.5, rely=0.5, anchor="center")
+        self.run_setup_btn = _button(
+            center, "Run Auto Setup", self._run_auto_setup, "primary"
+        )
+        self.run_setup_btn.pack(side="left", padx=(0, 4))
+        self.gear_btn = _button(center, "?", self._open_preset_dialog, "secondary", width=2)
+        self.gear_btn.pack(side="left")
+
+        self.gear_btn = _button(header, "⚙️", self._open_gear_modal, "secondary")
+        self.gear_btn.pack(side="right", padx=(8, 0))
         self._set_header_buttons(False)
 
         self.signal_bars = tk.Canvas(
@@ -831,18 +866,6 @@ class App:
         self.rows: list[StepRow] = []
         for index, title in enumerate(STEP_TITLES, start=1):
             self.rows.append(StepRow(self.steps_frame, index, title))
-
-        self.activity_label = tk.Label(
-            inner,
-            text="Connecting automatically…",
-            bg=CARD,
-            fg=MUTED,
-            font=("Segoe UI", 8),
-            anchor="w",
-            justify="left",
-            wraplength=510,
-        )
-        self.activity_label.pack(fill="x", pady=(5, 0))
 
     def _build_status_card(self, parent: tk.Misc) -> None:
         card = self._card(parent)
@@ -1127,9 +1150,9 @@ class App:
         self.status_dot.itemconfigure(self.status_dot_id, fill=color)
 
     def _set_activity(self, text: str) -> None:
-        self.activity_label.configure(text=text)
-        short = text if len(text) <= 96 else text[:93].rstrip() + "…"
-        self.status_activity.configure(text=short)
+        short = text if len(text) <= 96 else text[:93].rstrip() + "..."
+        if hasattr(self, "status_activity"):
+            self.status_activity.configure(text=short)
 
     def _set_busy(self, busy: bool) -> None:
         self.running = busy
@@ -1147,12 +1170,28 @@ class App:
     ) -> None:
         _set_enabled(self.refresh_btn, enabled)
         _set_enabled(self.reboot_btn, enabled if reboot is None else reboot)
+        if hasattr(self, "run_setup_btn"):
+            _set_enabled(self.run_setup_btn, enabled)
+        if hasattr(self, "gear_btn"):
+            _set_enabled(self.gear_btn, enabled)
 
     # ------------------------------------------------------------------ startup
     def _auto_start(self) -> None:
+        """Connect/sign in and start live monitoring (no config changes)."""
+        self._start_flow(auto_setup=None)
+
+    def _run_auto_setup(self) -> None:
+        """Run Auto Setup using the saved preset."""
+        if self._closing or self.running:
+            return
+        preset = load_preset()
+        self._start_flow(auto_setup=preset)
+
+    def _start_flow(self, auto_setup: dict[str, Any] | None = None) -> None:
         if self._closing or self.running:
             return
         self._cancel_retry()
+        self._stop_polling()
         self._reset_dashboard()
         self.session_ready = False
         self.cancel = threading.Event()
@@ -1162,15 +1201,113 @@ class App:
             except Exception:
                 pass
         self.client = B525Client(log=self._thread_message)
-        self.flow = SetupFlow(self.client, self.queue.put, self.cancel)
+        self.flow = SetupFlow(self.client, self.queue.put, self.cancel, auto_setup=auto_setup)
         self._set_busy(True)
         self._set_status("CONNECTING", AMBER)
-        self._set_activity("Connecting to 192.168.8.1 automatically…")
+        if auto_setup:
+            self._set_activity("Running Auto Setup...")
+        else:
+            self._set_activity("Connecting to router...")
         threading.Thread(target=self.flow.run, daemon=True).start()
+
+    def _open_preset_dialog(self) -> None:
+        if self._closing:
+            return
+        preset = load_preset()
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Auto Setup Preset")
+        dlg.configure(bg=BG)
+        dlg.resizable(False, False)
+        dlg.transient(self.root)
+        dlg.grab_set()
+
+        frame = tk.Frame(dlg, bg=BG, padx=16, pady=14)
+        frame.pack(fill="both", expand=True)
+        tk.Label(
+            frame,
+            text="Auto Setup Preset",
+            bg=BG,
+            fg=TEXT,
+            font=("Segoe UI", 11, "bold"),
+            anchor="w",
+        ).pack(anchor="w", pady=(0, 10))
+
+        # Band options
+        band_labels = [opt["label"] for opt in self._band_options] if self._band_options else []
+        if not band_labels:
+            band_labels = ["LTE FDD 1800 (B3)"]
+        if preset.get("band") and preset["band"] not in band_labels:
+            band_labels.insert(0, preset["band"])
+
+        antenna_labels = [label for label, _v in ANTENNA_OPTIONS]
+        dns_labels = list(GEAR_DNS_OPTIONS)
+
+        def add_row(label: str, values: list[str], current: str) -> tk.StringVar:
+            row = tk.Frame(frame, bg=BG)
+            row.pack(fill="x", pady=4)
+            tk.Label(
+                row, text=label, bg=BG, fg=MUTED, font=("Segoe UI", 9),
+                width=16, anchor="w",
+            ).pack(side="left")
+            var = tk.StringVar(value=current if current in values else (values[0] if values else ""))
+            combo = ttk.Combobox(
+                row, textvariable=var, state="readonly",
+                values=values, width=28, style="Dark.TCombobox", font=("Segoe UI", 9),
+            )
+            combo.pack(side="left", fill="x", expand=True)
+            return var
+
+        band_var = add_row("Preferred LTE Band", band_labels, preset.get("band", DEFAULT_PRESET["band"]))
+        antenna_var = add_row("Preferred Antenna", antenna_labels, preset.get("antenna", DEFAULT_PRESET["antenna"]))
+        dns_var = add_row("Preferred DNS", dns_labels, preset.get("dns", DEFAULT_PRESET["dns"]))
+
+        btns = tk.Frame(frame, bg=BG)
+        btns.pack(fill="x", pady=(14, 0))
+
+        def on_save() -> None:
+            data = {
+                "band": band_var.get() or DEFAULT_PRESET["band"],
+                "antenna": antenna_var.get() or DEFAULT_PRESET["antenna"],
+                "dns": dns_var.get() or DEFAULT_PRESET["dns"],
+            }
+            # resolve band code if known
+            for opt in self._band_options:
+                if opt.get("label") == data["band"]:
+                    data["band_code"] = opt.get("code", "")
+                    break
+            try:
+                save_preset(data)
+                self._set_activity("Auto Setup preset saved.")
+            except Exception as exc:
+                messagebox.showerror("Preset", f"Could not save preset: {exc}", parent=dlg)
+                return
+            dlg.destroy()
+
+        def on_cancel() -> None:
+            dlg.destroy()
+
+        save_btn = _button(btns, "Save", on_save, "primary", width=10)
+        save_btn.pack(side="right", padx=(8, 0))
+        cancel_btn = _button(btns, "Cancel", on_cancel, "secondary", width=10)
+        cancel_btn.pack(side="right")
+
+        # Center dialog over root
+        dlg.update_idletasks()
+        try:
+            rx = self.root.winfo_x()
+            ry = self.root.winfo_y()
+            rw = self.root.winfo_width()
+            rh = self.root.winfo_height()
+            dw = dlg.winfo_width()
+            dh = dlg.winfo_height()
+            dlg.geometry(f"+{rx + max(0, (rw - dw)//2)}+{ry + max(0, (rh - dh)//3)}")
+        except Exception:
+            pass
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
 
     def _reset_dashboard(self) -> None:
         for row in self.rows:
-            row.set_state("pending", "Waiting")
+            row.set_state("pending")
         self.progress_ratio = 0.0
         self.percent_label.configure(text="0%")
         self._draw_progress()
@@ -1210,9 +1347,7 @@ class App:
         if kind == "step":
             index = int(event.get("index", 0))
             if 1 <= index <= len(self.rows):
-                self.rows[index - 1].set_state(
-                    event.get("state", "pending"), event.get("detail", "")
-                )
+                self.rows[index - 1].set_state(event.get("state", "pending"))
                 completed = sum(
                     1 for row in self.rows if row.state in ("done", "skipped")
                 )

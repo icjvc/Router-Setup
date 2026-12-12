@@ -80,6 +80,7 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4.5 13.5H11l-1 8.5 9.5-12H12l1-8z"/></svg>
             <span>Run Auto Setup</span>
           </button>
+          <button class="icon-button" id="presetBtn" type="button" aria-label="Auto Setup preset" title="Auto Setup preset">&#9881;</button>
           <button class="button subtle setup-button hidden" id="cancelBtn" type="button">Cancel</button>
         </div>
       </div>
@@ -94,11 +95,6 @@
 
       <ol class="steps" id="setupSteps"></ol>
       <div class="form-error hidden" id="setupError" role="alert"></div>
-
-      <div class="setup-note">
-        Locks LTE Band 3 (1800 MHz), selects the external antenna, and reads live signal.
-        Wi-Fi and the admin password are never changed.
-      </div>
     </section>
 
     <section class="card signal-card" aria-labelledby="signalTitle">
@@ -271,6 +267,30 @@
   </div>
 </div>
 
+<div class="overlay" id="presetOverlay" aria-hidden="true">
+  <div class="overlay-backdrop" data-close="preset"></div>
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="presetTitle">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="sheet-head">
+      <h2 id="presetTitle">Auto Setup preset</h2>
+      <button class="icon-button" id="presetClose" type="button" aria-label="Close preset">x</button>
+    </div>
+    <div class="sheet-body">
+      <label class="field-label" for="presetBand">Preferred LTE band</label>
+      <select class="select" id="presetBand"></select>
+      <label class="field-label" for="presetAntenna">Preferred antenna</label>
+      <select class="select" id="presetAntenna"></select>
+      <label class="field-label" for="presetDns">Preferred DNS</label>
+      <select class="select" id="presetDns"></select>
+      <div class="form-error hidden" id="presetError" role="alert"></div>
+      <div class="preset-actions">
+        <button class="button primary block" id="presetSave" type="button">Save</button>
+        <button class="button subtle block" id="presetCancel" type="button">Cancel</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div class="overlay" id="confirmOverlay" aria-hidden="true">
   <div class="overlay-backdrop" id="confirmBackdrop"></div>
   <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
@@ -279,6 +299,29 @@
     <div class="dialog-actions">
       <button class="button subtle" id="confirmCancel" type="button">Cancel</button>
       <button class="button danger" id="confirmOk" type="button">Confirm</button>
+    </div>
+  </div>
+</div>
+
+<div class="overlay" id="presetOverlay" aria-hidden="true">
+  <div class="overlay-backdrop" data-close="preset"></div>
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="presetTitle">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="sheet-head">
+      <h2 id="presetTitle">Auto Setup preset</h2>
+      <button class="icon-button" id="presetClose" type="button" aria-label="Close preset">×</button>
+    </div>
+    <div class="sheet-body">
+      <label class="field-label" for="presetBand">Preferred LTE Band</label>
+      <select class="select" id="presetBand"></select>
+      <label class="field-label" for="presetAntenna">Preferred Antenna</label>
+      <select class="select" id="presetAntenna"></select>
+      <label class="field-label" for="presetDns">Preferred DNS</label>
+      <select class="select" id="presetDns"></select>
+      <div class="dialog-actions">
+        <button class="button subtle" id="presetCancel" type="button">Cancel</button>
+        <button class="button primary" id="presetSave" type="button">Save</button>
+      </div>
     </div>
   </div>
 </div>
