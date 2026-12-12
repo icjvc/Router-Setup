@@ -71,6 +71,7 @@ class SetupFlow:
             self._login()
             if self.auto_setup:
                 self._check_config_step()
+                self._wait_after_quick_setup()
                 self._band_step()
                 self._antenna_step()
                 self._dns_step()
@@ -123,6 +124,30 @@ class SetupFlow:
         except RouterError:
             pass
         self._step(2, "done", "")
+
+    def _wait_after_quick_setup(self) -> None:
+        """Wait for Wi-Fi to return, then refresh the session once."""
+        self._check_cancel()
+        self._step(2, "running", "Waiting for Wi-Fi reconnect...")
+        self._message("Waiting for Wi-Fi reconnect...")
+        deadline = time.monotonic() + 20.0
+        while True:
+            self._check_cancel()
+            try:
+                # Plain GET of api/webserver/SesTokInfo.
+                self.client.refresh_token()
+                break
+            except RouterError:
+                if time.monotonic() >= deadline:
+                    raise RouterError(
+                        "The router did not come back after Quick Setup. "
+                        "Reconnect to its Wi-Fi and try again."
+                    )
+                time.sleep(2.0)
+        # One fresh login with the configured password (never the factory one).
+        self.client.reconnect("admin1234")
+        self._step(2, "done", "")
+        self._message("Wi-Fi reconnected. Session refreshed.")
 
     def _band_step(self) -> None:
         self._check_cancel()

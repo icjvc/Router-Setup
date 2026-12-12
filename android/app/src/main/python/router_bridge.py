@@ -466,7 +466,7 @@ def _run_setup() -> None:
     preset = _preset or dict(DEFAULT_AUTO_SETUP_PRESET)
     try:
         _run_step("login", _setup_login)
-        _run_step("check", _setup_check)
+        _run_step("check", _setup_check_and_reconnect)
         _run_step("band", lambda: _setup_band(preset))
         _run_step("antenna", lambda: _setup_antenna(preset))
         _run_step("dns", lambda: _setup_dns(preset))
@@ -560,6 +560,37 @@ def _setup_check() -> str:
         pass
     model = info.get("DeviceName") or "B525s-65a"
     return f"{model} is configured. Mobile setup leaves Wi-Fi and the admin password unchanged."
+
+
+def _wait_for_wifi_reconnect() -> None:
+    """Wait for Wi-Fi to return after Quick Setup, then refresh the session."""
+    _job_message("Waiting for Wi-Fi reconnect...")
+    LOG.info("Waiting for Wi-Fi reconnect after Quick Setup")
+    client = _make_client()
+    deadline = time.monotonic() + 20.0
+    while True:
+        if _cancel.is_set():
+            raise SetupCancelled()
+        try:
+            # Plain GET of api/webserver/SesTokInfo.
+            client.refresh_token()
+            break
+        except RouterError:
+            if time.monotonic() >= deadline:
+                raise RouterError(
+                    "The router did not come back after Quick Setup. "
+                    "Reconnect to its Wi-Fi and try again."
+                )
+            time.sleep(2.0)
+    _job_message("Wi-Fi reconnected. Refreshing session...")
+    client.reconnect(DEFAULT_PASSWORD)
+    LOG.info("Re-logged in with %s after Quick Setup", DEFAULT_PASSWORD)
+
+
+def _setup_check_and_reconnect() -> str:
+    detail = _setup_check()
+    _wait_for_wifi_reconnect()
+    return detail
 
 
 def _setup_band(preset: dict[str, Any] | None = None) -> str:
