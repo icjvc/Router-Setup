@@ -752,7 +752,7 @@ class App:
         ).pack(anchor="w")
         tk.Label(
             left,
-            text=f"Huawei B525s-65a  ?  {DEFAULT_URL.replace('http://', '')}",
+            text=f"Huawei B525s-65a  -  {DEFAULT_URL.replace('http://', '')}",
             bg=BG,
             fg=MUTED,
             font=("Segoe UI", 8),
@@ -771,11 +771,8 @@ class App:
             center, "Run Auto Setup", self._run_auto_setup, "primary"
         )
         self.run_setup_btn.pack(side="left", padx=(0, 4))
-        self.gear_btn = _button(center, "?", self._open_preset_dialog, "secondary", width=2)
+        self.gear_btn = _button(center, "Settings", self._open_gear_modal, "secondary")
         self.gear_btn.pack(side="left")
-
-        self.gear_btn = _button(header, "⚙️", self._open_gear_modal, "secondary")
-        self.gear_btn.pack(side="right", padx=(8, 0))
         self._set_header_buttons(False)
 
         self.signal_bars = tk.Canvas(
@@ -1210,7 +1207,7 @@ class App:
             self._set_activity("Connecting to router...")
         threading.Thread(target=self.flow.run, daemon=True).start()
 
-    def _open_preset_dialog(self) -> None:
+    def _open_gear_modal(self) -> None:
         if self._closing:
             return
         preset = load_preset()

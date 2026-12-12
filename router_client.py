@@ -730,6 +730,43 @@ class B525Client:
         self.state = _children_dict(root)
         return self.state
 
+    def _probe_login_page(self) -> str:
+        """Return the landing page and state-login payload as lower-case text."""
+        parts: list[str] = []
+        for path in ("/", "api/user/state-login"):
+            try:
+                if self.session is None:
+                    self._creating_session()
+                assert self.session is not None
+                with self._http_lock:
+                    response = self.session.get(
+                        self._url(path),
+                        timeout=self.timeout,
+                        allow_redirects=True,
+                    )
+                parts.append(str(response.url or ""))
+                parts.append(str(response.headers.get("Location") or ""))
+                parts.append(response.text or "")
+            except requests.RequestException:
+                continue
+        return " ".join(parts).lower()
+
+    def detect_password(self) -> str | None:
+        """Return the single password the router's login page expects.
+
+        A factory-fresh router serves ``quicksetup.html`` and
+        ``<firstlogin>1</firstlogin>`` and expects ``admin``.  A configured
+        router serves ``home.html`` and ``<firstlogin>0</firstlogin>`` and
+        expects ``admin1234``.  These states are mutually exclusive, so only
+        one candidate is ever tried (never both).
+        """
+        haystack = self._probe_login_page()
+        if "quicksetup.html" in haystack or "<firstlogin>1</firstlogin>" in haystack:
+            return "admin"
+        if "home.html" in haystack or "<firstlogin>0</firstlogin>" in haystack:
+            return TARGET_PASSWORD
+        return None
+
     def _scram_auth(self, password: str) -> None:
         first_nonce = secrets.token_hex(32)
         challenge_xml = _build_xml(
@@ -853,18 +890,24 @@ class B525Client:
     def login(self, candidates: Iterable[str] | None = None) -> str:
         """Reuse a recently cached session, otherwise sign in.
 
-        The configured password (admin1234) is attempted first and the factory
-        default (admin) only as a fallback. A 108010 lockout stops the sequence
-        immediately so the app never burns through retries.
+        Before signing in, the landing page and ``state-login`` payload are
+        probed so exactly one password is used: ``admin`` for a factory-fresh
+        router (quicksetup / firstlogin=1) and ``admin1234`` for a configured
+        router (home / firstlogin=0).  The two are never both attempted, which
+        avoids burning login attempts.  A 108010 lockout stops immediately.
         """
         if candidates is None:
             cached_password = self._resume_cached_session()
             if cached_password is not None:
                 return cached_password
+            detected = self.detect_password()
+            wanted = [detected] if detected else list(PASSWORDS)
+        else:
+            wanted = list(candidates)
 
         last_error: Exception | None = None
         last_code: str | None = None
-        for password in (list(candidates) if candidates is not None else list(PASSWORDS)):
+        for password in wanted:
             try:
                 self._login_once(password)
                 mode = "SCRAM" if self.scram_supported else "legacy"

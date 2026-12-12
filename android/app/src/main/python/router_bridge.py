@@ -215,10 +215,16 @@ def _normalise_url(value: str) -> str:
     return value
 
 
-def _candidates() -> list[str]:
+def _candidates() -> list[str] | None:
+    """Return an explicit password candidate, or None to let the client probe.
+
+    For the default setup the client inspects the router landing page and only
+    tries the password that firmware actually expects (admin for a factory
+    router, admin1234 for a configured router) instead of trying both.
+    """
     password = _settings.get("password") or DEFAULT_PASSWORD
     if password == DEFAULT_PASSWORD:
-        return [DEFAULT_PASSWORD, "admin"]
+        return None
     return [password]
 
 
