@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#121613">
+  <title>B525 Mobile</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="app">
+  <div class="top-wrap">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <span></span><span></span><span></span><span></span>
+        </div>
+        <div class="brand-copy">
+          <div class="brand-title">B525 <span>Mobile</span></div>
+          <div class="brand-sub" id="modelLine">Huawei B525 · LTE router</div>
+        </div>
+      </div>
+      <div class="top-actions">
+        <div class="conn-pill" id="connPill" title="Connection status">
+          <span class="conn-dot"></span>
+          <span id="connText">Starting</span>
+        </div>
+        <button class="icon-button" id="settingsBtn" type="button" aria-label="Router settings" title="Router settings">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 7h8M16 7h4M4 12h3M11 12h9M4 17h8M16 17h4"/>
+            <circle cx="14" cy="7" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="14" cy="17" r="2"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="banners">
+      <div class="banner warn hidden" id="wifiBanner" role="alert">
+        <div class="banner-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M2 8a16 16 0 0 1 20 0M5 12a11 11 0 0 1 14 0M8.5 16a6 6 0 0 1 7 0"/><circle cx="12" cy="19.5" r="1.4"/></svg>
+        </div>
+        <div class="banner-copy">
+          <strong>Wi-Fi disconnected</strong>
+          <span>Reconnect to the router's Wi-Fi network to keep control.</span>
+        </div>
+        <button class="banner-action" id="wifiSettingsBtn" type="button">Wi-Fi</button>
+      </div>
+
+      <div class="banner info hidden" id="netBanner" role="status" aria-live="polite">
+        <div class="spinner small" id="netBannerSpinner"></div>
+        <div class="banner-copy">
+          <strong id="netBannerTitle">Router reconnecting to network... waiting</strong>
+          <span id="netBannerText">The router is restarting its radio. Setup will resume automatically.</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <main class="content">
+    <section class="card setup-card" aria-labelledby="setupTitle">
+      <div class="setup-head">
+        <div class="setup-copy">
+          <div class="eyebrow">One tap configuration</div>
+          <h2 id="setupTitle">Auto Setup</h2>
+          <p class="muted" id="setupMessage">Preparing the router connection...</p>
+        </div>
+        <div class="setup-actions">
+          <button class="button primary setup-button" id="setupBtn" type="button">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4.5 13.5H11l-1 8.5 9.5-12H12l1-8z"/></svg>
+            <span>Run Auto Setup</span>
+          </button>
+          <button class="button subtle setup-button hidden" id="cancelBtn" type="button">Cancel</button>
+        </div>
+      </div>
+
+      <div class="progress-track" aria-hidden="true">
+        <div class="progress-fill" id="setupBar"></div>
+      </div>
+      <div class="progress-meta">
+        <span id="setupProgressLabel">Not started</span>
+        <span id="setupTiming"></span>
+      </div>
+
+      <ol class="steps" id="setupSteps"></ol>
+      <div class="form-error hidden" id="setupError" role="alert"></div>
+
+      <div class="setup-note">
+        Locks LTE Band 3 (1800 MHz), selects the external antenna, and reads live signal.
+        Wi-Fi and the admin password are never changed.
+      </div>
+    </section>
+
+    <section class="card signal-card" aria-labelledby="signalTitle">
+      <div class="card-head">
+        <div>
+          <div class="eyebrow">Live connection</div>
+          <h2 id="signalTitle">Signal</h2>
+        </div>
+        <span class="updated" id="updatedAt">—</span>
+      </div>
+
+      <div class="signal-summary">
+        <div class="signal-left">
+          <div class="signal-bars" id="signalBars" role="img" aria-label="Signal strength">
+            <span></span><span></span><span></span><span></span><span></span>
+          </div>
+          <div class="signal-caption" id="signalCaption">Waiting for signal</div>
+        </div>
+        <span class="network-badge idle" id="networkBadge">4G</span>
+      </div>
+
+      <div class="metrics">
+        <div class="metric">
+          <div class="metric-head"><span>RSRP</span><span class="quality none" id="rsrpQuality">No data</span></div>
+          <div class="metric-reading"><strong id="rsrpValue">—</strong><small>dBm</small></div>
+          <div class="meter"><span class="fill none" id="rsrpMeter"></span></div>
+        </div>
+        <div class="metric">
+          <div class="metric-head"><span>RSSI</span><span class="quality none" id="rssiQuality">No data</span></div>
+          <div class="metric-reading"><strong id="rssiValue">—</strong><small>dBm</small></div>
+          <div class="meter"><span class="fill none" id="rssiMeter"></span></div>
+        </div>
+        <div class="metric">
+          <div class="metric-head"><span>SINR</span><span class="quality none" id="sinrQuality">No data</span></div>
+          <div class="metric-reading"><strong id="sinrValue">—</strong><small>dB</small></div>
+          <div class="meter"><span class="fill none" id="sinrMeter"></span></div>
+        </div>
+        <div class="metric">
+          <div class="metric-head"><span>RSRQ</span><span class="quality none" id="rsrqQuality">No data</span></div>
+          <div class="metric-reading"><strong id="rsrqValue">—</strong><small>dB</small></div>
+          <div class="meter"><span class="fill none" id="rsrqMeter"></span></div>
+        </div>
+      </div>
+
+      <div class="serving" id="servingCell">
+        <div><span>Band</span><strong id="servingBand">—</strong></div>
+        <div><span>PCI</span><strong id="servingPci">—</strong></div>
+        <div><span>Cell ID</span><strong id="servingCellId">—</strong></div>
+      </div>
+    </section>
+
+    <div class="two-col">
+      <section class="card" aria-labelledby="bandTitle">
+        <div class="card-head">
+          <div>
+            <div class="eyebrow">Radio</div>
+            <h2 id="bandTitle">LTE band</h2>
+          </div>
+          <span class="pill" id="bandCurrent">—</span>
+        </div>
+        <label class="field-label" for="bandSelect">Preferred band</label>
+        <select class="select" id="bandSelect"></select>
+        <button class="button block" id="bandApply" type="button">Apply band</button>
+        <p class="hint">Changing the band restarts the LTE radio for a few seconds. Auto Setup selects Band 3.</p>
+      </section>
+
+      <section class="card" aria-labelledby="antennaTitle">
+        <div class="card-head">
+          <div>
+            <div class="eyebrow">Ports</div>
+            <h2 id="antennaTitle">Antenna</h2>
+          </div>
+          <span class="pill" id="antennaCurrent">—</span>
+        </div>
+        <label class="field-label" for="antennaSelect">Antenna mode</label>
+        <select class="select" id="antennaSelect"></select>
+        <button class="button block" id="antennaApply" type="button">Apply antenna</button>
+        <p class="hint">Use External only when both antenna ports are connected.</p>
+      </section>
+    </div>
+
+    <section class="card" aria-labelledby="dnsTitle">
+      <div class="card-head">
+        <div>
+          <div class="eyebrow">WAN</div>
+          <h2 id="dnsTitle">DNS</h2>
+        </div>
+        <span class="pill" id="dnsCurrent">Auto (ISP)</span>
+      </div>
+      <label class="field-label" for="dnsSelect">DNS provider</label>
+      <select class="select" id="dnsSelect"></select>
+      <button class="button block" id="dnsApply" type="button">Apply DNS</button>
+      <p class="hint">DNS is applied to the router's internet connection and affects every device.</p>
+    </section>
+
+    <section class="card devices-card" aria-labelledby="devicesTitle">
+      <div class="card-head">
+        <div>
+          <div class="eyebrow">Connected now</div>
+          <h2 id="devicesTitle">Devices</h2>
+        </div>
+        <button class="icon-button small" id="refreshDevices" type="button" aria-label="Refresh devices" title="Refresh devices">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 6.3M20 5v6h-6"/></svg>
+        </button>
+      </div>
+
+      <div class="device-toggles">
+        <button class="device-toggle on" id="wifiToggle" type="button" aria-pressed="true">
+          <svg class="toggle-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 8a16 16 0 0 1 20 0M5 12a11 11 0 0 1 14 0M8.5 16a6 6 0 0 1 7 0"/><circle cx="12" cy="19.5" r="1.4"/></svg>
+          <span class="toggle-label">Wi-Fi</span>
+          <span class="count" id="wifiCount">0</span>
+          <span class="switch" aria-hidden="true"><span></span></span>
+        </button>
+        <button class="device-toggle on" id="wiredToggle" type="button" aria-pressed="true">
+          <svg class="toggle-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16v9H4zM8 15v4M16 15v4M7 19h10M8 9h2M12 9h4"/></svg>
+          <span class="toggle-label">Wired</span>
+          <span class="count" id="wiredCount">0</span>
+          <span class="switch" aria-hidden="true"><span></span></span>
+        </button>
+      </div>
+
+      <div class="host-list" id="hostList">
+        <div class="empty-state">Waiting for router data...</div>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <span>B525 Mobile</span>
+      <span class="footer-dot">•</span>
+      <span>Local connection only</span>
+    </footer>
+  </main>
+</div>
+
+<div class="splash" id="splash">
+  <div class="splash-mark" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+  <h1>B525 Mobile</h1>
+  <p id="splashText">Starting the router engine...</p>
+  <div class="spinner" id="splashSpinner"></div>
+  <button class="button subtle hidden" id="splashRetry" type="button">Retry</button>
+</div>
+
+<div class="overlay" id="settingsOverlay" aria-hidden="true">
+  <div class="overlay-backdrop" data-close="settings"></div>
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="sheet-head">
+      <h2 id="settingsTitle">Router settings</h2>
+      <button class="icon-button" id="settingsClose" type="button" aria-label="Close settings">×</button>
+    </div>
+    <div class="sheet-body">
+      <label class="field-label" for="routerUrl">Router address</label>
+      <input class="input" id="routerUrl" inputmode="url" autocomplete="off" spellcheck="false" placeholder="192.168.8.1">
+      <label class="field-label" for="routerPassword">Admin password</label>
+      <div class="password-row">
+        <input class="input" id="routerPassword" type="password" autocomplete="off" placeholder="admin1234">
+        <button class="button subtle slim" id="togglePassword" type="button">Show</button>
+      </div>
+      <p class="hint">Defaults are 192.168.8.1 and admin1234. Auto Setup never changes your Wi-Fi name, Wi-Fi password, or admin password.</p>
+      <div class="form-error hidden" id="settingsError" role="alert"></div>
+      <button class="button primary block" id="saveSettings" type="button">Save settings</button>
+      <div class="divider"></div>
+      <button class="button danger-ghost block" id="rebootBtn" type="button">Reboot router</button>
+      <p class="hint center">The router will be offline for about a minute.</p>
+    </div>
+  </div>
+</div>
+
+<div class="overlay" id="confirmOverlay" aria-hidden="true">
+  <div class="overlay-backdrop" id="confirmBackdrop"></div>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
+    <h3 id="confirmTitle">Confirm</h3>
+    <p id="confirmText"></p>
+    <div class="dialog-actions">
+      <button class="button subtle" id="confirmCancel" type="button">Cancel</button>
+      <button class="button danger" id="confirmOk" type="button">Confirm</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script src="app.js"></script>
+</body>
+</html>

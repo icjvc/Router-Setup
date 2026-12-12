@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.log
+
+# Windows / PyInstaller build output
+build/
+
+# Android build output and machine-specific files
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+
+# IDE / editor
+.idea/
+*.iml
+.vscode/
+
+# Local state and secrets (never commit)
+settings.json
+session.json
+b525_session.json
+
+# OS noise
+Thumbs.db
+desktop.ini
+.DS_Store
