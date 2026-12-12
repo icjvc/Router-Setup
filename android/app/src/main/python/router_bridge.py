@@ -682,15 +682,17 @@ def reboot_router(_payload: dict[str, Any] | None = None) -> dict[str, Any]:
         # Confirm the router is reachable before issuing the reboot, so a Wi-Fi
         # problem is not mistaken for a successful reboot.
         client.bootstrap()
-        xml = _build_xml([("control", "1")])
+        xml = _build_xml([("Control", "1")])
         try:
-            client._request(
+            response = client._request(
                 "POST",
                 "api/device/control",
                 xml,
                 content_type="application/x-www-form-urlencoded; charset=UTF-8",
                 allow_relogin=False,
             )
+            if (response.text or "").strip().upper() != "OK":
+                raise RouterError("The router did not confirm the reboot request.")
         except RouterError as exc:
             # Huawei firmware sometimes drops the HTTP connection while it is
             # already restarting. The reachability check above makes that a
@@ -698,6 +700,9 @@ def reboot_router(_payload: dict[str, Any] | None = None) -> dict[str, Any]:
             if str(exc.code) != "NETWORK":
                 raise
             LOG.info("Router closed the connection while rebooting")
+        # The running session cannot survive a reboot, so drop the cached copy
+        # before the client is closed.
+        client.forget_cached_session()
         _close_client(logout=False)
         return {
             "message": "Router is rebooting. It will be back in about one minute."

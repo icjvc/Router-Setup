@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import ttk
+from tkinter import messagebox, ttk
 from typing import Any, Callable
 
 from flow import SetupFlow
@@ -42,6 +42,7 @@ PILL = "#2A2A2A"
 PILL_OFF = "#202020"
 SECONDARY = "#333333"
 SECONDARY_HOVER = "#3D3D3D"
+RED_HOVER = "#4A2A2A"
 DISABLED_BG = "#2B2B2B"
 DISABLED_FG = "#666666"
 TITLEBAR_BG = "#181818"
@@ -125,6 +126,8 @@ def _button(
         bg, fg, hover = GREEN, "#FFFFFF", GREEN_HOVER
     elif kind == "link":
         bg, fg, hover = CARD, BLUE, CARD_ACTIVE
+    elif kind == "danger":
+        bg, fg, hover = SECONDARY, TEXT, RED_HOVER
     else:
         bg, fg, hover = SECONDARY, TEXT, SECONDARY_HOVER
     btn = tk.Button(
@@ -735,7 +738,10 @@ class App:
 
         self.refresh_btn = _button(header, "Refresh", self._refresh, "secondary")
         self.refresh_btn.pack(side="right", padx=(8, 0))
-        _set_enabled(self.refresh_btn, False)
+
+        self.reboot_btn = _button(header, "Reboot", self._reboot, "danger")
+        self.reboot_btn.pack(side="right", padx=(8, 0))
+        self._set_header_buttons(False)
 
         self.signal_bars = tk.Canvas(
             header, width=38, height=20, bg=BG, highlightthickness=0
@@ -1127,7 +1133,7 @@ class App:
 
     def _set_busy(self, busy: bool) -> None:
         self.running = busy
-        _set_enabled(self.refresh_btn, not busy and not self._closing)
+        self._set_header_buttons(not busy and not self._closing)
         self._set_controls_enabled(not busy and not self.control_busy)
 
     def _set_controls_enabled(self, enabled: bool) -> None:
@@ -1135,6 +1141,12 @@ class App:
         for combo in (self.band_combo, self.antenna_combo, self.dns_combo):
             combo.configure(state=state)
         self.live_label.configure(text="LIVE" if enabled else "")
+
+    def _set_header_buttons(
+        self, enabled: bool, *, reboot: bool | None = None
+    ) -> None:
+        _set_enabled(self.refresh_btn, enabled)
+        _set_enabled(self.reboot_btn, enabled if reboot is None else reboot)
 
     # ------------------------------------------------------------------ startup
     def _auto_start(self) -> None:
@@ -1218,7 +1230,7 @@ class App:
             self._set_busy(False)
             self._set_status("LIVE", GREEN)
             self._set_activity("Live monitoring active · signal and devices update every 2 s.")
-            _set_enabled(self.refresh_btn, True)
+            self._set_header_buttons(True)
             self._start_polling()
             self._queue_status_load()
         elif kind == "fatal":
@@ -1228,7 +1240,7 @@ class App:
             self._set_status("ERROR", RED)
             message = event.get("message", "Unknown error")
             self._set_activity(message)
-            _set_enabled(self.refresh_btn, not self._closing)
+            self._set_header_buttons(not self._closing, reboot=False)
             if event.get("code") == "NETWORK":
                 self._schedule_retry(15)
         elif kind == "live":
@@ -1248,27 +1260,48 @@ class App:
             self.refreshing = False
             self.session_ready = True
             self._apply_status(event.get("data", {}))
-            _set_enabled(self.refresh_btn, not self.running and not self._closing)
+            self._set_header_buttons(not self.running and not self._closing)
         elif kind == "status_error":
             self.refreshing = False
-            _set_enabled(self.refresh_btn, not self.running and not self._closing)
+            self._set_header_buttons(not self.running and not self._closing)
             self._set_status("RETRYING", AMBER)
             self._set_activity(f"Status refresh failed: {event.get('message', '')}")
         elif kind == "control_ok":
             self.control_busy = False
             self.session_ready = True
             self._set_controls_enabled(True)
-            _set_enabled(self.refresh_btn, True)
+            self._set_header_buttons(True)
             self._set_status("LIVE", GREEN)
             self._set_activity(event.get("message", ""))
             self._queue_status_load()
         elif kind == "control_error":
             self.control_busy = False
             self._set_controls_enabled(True)
-            _set_enabled(self.refresh_btn, True)
+            self._set_header_buttons(True)
             self._set_status("ERROR", RED)
             self._set_activity(event.get("message", "The setting could not be applied."))
             self._sync_controls()
+        elif kind == "reboot_ok":
+            self.control_busy = False
+            self.session_ready = False
+            self._stop_polling()
+            self.client = None
+            self._set_controls_enabled(False)
+            _set_enabled(self.refresh_btn, not self._closing)
+            _set_enabled(self.reboot_btn, False)
+            self._set_status("REBOOTING", AMBER)
+            self._set_activity(
+                event.get(
+                    "message",
+                    "Router is rebooting. It will be back in about one minute.",
+                )
+            )
+        elif kind == "reboot_error":
+            self.control_busy = False
+            self._set_controls_enabled(True)
+            self._set_header_buttons(not self.running and not self._closing)
+            self._set_status("ERROR", RED)
+            self._set_activity(event.get("message", "The router could not be rebooted."))
         # Progress spinner
         if self.running:
             self._set_busy(True)
@@ -1332,7 +1365,7 @@ class App:
         if self.refreshing:
             return
         self.refreshing = True
-        _set_enabled(self.refresh_btn, False)
+        self._set_header_buttons(False)
         client = self.client
         self._set_status("REFRESHING", BLUE)
         self._set_activity("Reading router status…")
@@ -1497,6 +1530,39 @@ class App:
         if not self._polling:
             self._start_polling()
 
+    def _reboot(self) -> None:
+        if self._closing or self.running or self.control_busy or self.refreshing:
+            return
+        if self.client is None or not self.session_ready:
+            self._set_activity("Connect to the router before rebooting.")
+            return
+        confirmed = messagebox.askyesno(
+            "Reboot router",
+            "Restart the router now?\n\n"
+            "The connection will drop and the router will be offline for about a minute.",
+            parent=self.root,
+        )
+        if not confirmed:
+            return
+        client = self.client
+        self.control_busy = True
+        self._set_controls_enabled(False)
+        self._set_header_buttons(False)
+        self._set_status("REBOOTING", AMBER)
+        self._set_activity("Rebooting router...")
+
+        def worker() -> None:
+            try:
+                result = client.reboot_router()
+                message = "Router is rebooting. It will be back in about one minute."
+                if isinstance(result, dict) and result.get("message"):
+                    message = str(result["message"])
+                self.queue.put({"type": "reboot_ok", "message": message})
+            except Exception as exc:
+                self.queue.put({"type": "reboot_error", "message": str(exc)})
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _on_band_selected(self) -> None:
         if self.running or self.control_busy or self.client is None:
             return
@@ -1546,7 +1612,7 @@ class App:
     ) -> None:
         self.control_busy = True
         self._set_controls_enabled(False)
-        _set_enabled(self.refresh_btn, False)
+        self._set_header_buttons(False)
         self._set_status("APPLYING", BLUE)
         self._set_activity(pending)
 

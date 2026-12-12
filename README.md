@@ -15,6 +15,7 @@ signal, device, band, antenna and DNS controls.
   credentials, locks LTE Band 3 (1800 MHz), and selects the External antenna.
 - Live signal gauges for RSRP, RSSI, SINR and RSRQ.
 - Immediate LTE band, antenna and DNS controls, verified after each change.
+- One-click router reboot from the header, with confirmation.
 - Wi-Fi and Wired client counts, refreshed automatically.
 - Single windowed executable; no Python installation required.
 

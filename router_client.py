@@ -1451,6 +1451,29 @@ class B525Client:
             "provider": provider,
         }
 
+    def reboot_router(self) -> dict[str, Any]:
+        """Restart the router and discard the now-invalid cached session."""
+        xml = _build_xml([("Control", "1")])
+        response = self._request(
+            "POST",
+            "api/device/control",
+            xml,
+            content_type=FORM_TYPE,
+            allow_relogin=False,
+        )
+        if (response.text or "").strip().upper() != "OK":
+            raise RouterError("The router did not confirm the reboot request.")
+        # The router is restarting, so the cached cookie/token are no longer
+        # usable. Clear them before the process can reuse or log out the session.
+        self.forget_cached_session()
+        self.logged_in = False
+        self.token = None
+        self.close()
+        self.log("Router accepted the reboot command.")
+        return {
+            "message": "Router is rebooting. It will be back in about one minute."
+        }
+
     # ------------------------------------------------------------------ extras
     def refresh_snapshot(self) -> dict[str, Any]:
         signal = self.get_signal()
