@@ -633,12 +633,7 @@ class B525Client:
             if code in WRONG_PASSWORD_CODES:
                 raise AuthError(message or "The current router password was rejected.", code)
             if code in LOCKOUT_CODES:
-                raise AuthError(
-                    message
-                    or "The router is temporarily locked after repeated sign-in attempts. "
-                    "Wait a few minutes before trying again.",
-                    code,
-                )
+                raise AuthError("Router locked (108010) - wait 5 min", code)
             if code in {"100002", "100004"}:
                 raise UnsupportedError(message or "This router does not support the requested operation.", code)
             raise RouterError(message or f"Router request failed with code {code}.", code)
@@ -655,41 +650,51 @@ class B525Client:
         return self.state
 
     def _probe_login_page(self) -> str:
-        """Return the landing page and state-login payload as lower-case text."""
+        """Return the landing URL, Location header, and JS redirect targets."""
         parts: list[str] = []
-        for path in ("/", "api/user/state-login"):
-            try:
-                if self.session is None:
-                    self._creating_session()
-                assert self.session is not None
-                with self._http_lock:
-                    response = self.session.get(
-                        self._url(path),
-                        timeout=self.timeout,
-                        allow_redirects=True,
-                    )
-                parts.append(str(response.url or ""))
-                parts.append(str(response.headers.get("Location") or ""))
-                parts.append(response.text or "")
-            except requests.RequestException:
-                continue
+        try:
+            if self.session is None:
+                self._creating_session()
+            assert self.session is not None
+            with self._http_lock:
+                response = self.session.get(
+                    self._url("/"),
+                    timeout=self.timeout,
+                    allow_redirects=True,
+                )
+            body = response.text or ""
+            parts.extend(
+                [
+                    str(response.url or ""),
+                    str(response.headers.get("Location") or ""),
+                ]
+            )
+            # requests cannot follow relative or JavaScript redirects, so
+            # extract their targets from the page/script text.
+            for pattern in (
+                r"(?:window\.)?location(?:\.href)?\s*=\s*['\"]([^'\"]+)['\"]",
+                r"location\.replace\(\s*['\"]([^'\"]+)['\"]",
+                r"url\s*=\s*['\"]([^'\"]*?(?:quicksetup|home)\.html[^'\"]*)['\"]",
+            ):
+                parts.extend(re.findall(pattern, body, re.IGNORECASE))
+        except requests.RequestException:
+            pass
         return " ".join(parts).lower()
 
-    def detect_password(self) -> str | None:
-        """Return the single password the router's login page expects.
+    def detect_password(self) -> str:
+        """Return the single password implied by the landing URL.
 
-        A factory-fresh router serves ``quicksetup.html`` and
-        ``<firstlogin>1</firstlogin>`` and expects ``admin``.  A configured
-        router serves ``home.html`` and ``<firstlogin>0</firstlogin>`` and
-        expects ``admin1234``.  These states are mutually exclusive, so only
-        one candidate is ever tried (never both).
+        This firmware reports ``<firstlogin>1</firstlogin>`` even after it is
+        configured, so firstlogin is ignored completely.  Only
+        ``quicksetup.html`` in the landing URL/redirect target means factory
+        reset (``admin``); every other result, including ``home.html``, is
+        treated as configured (``admin1234``).  Exactly one password is ever
+        returned, so there is no second attempt and no lockout burn.
         """
         haystack = self._probe_login_page()
-        if "quicksetup.html" in haystack or "<firstlogin>1</firstlogin>" in haystack:
+        if "quicksetup.html" in haystack:
             return "admin"
-        if "home.html" in haystack or "<firstlogin>0</firstlogin>" in haystack:
-            return TARGET_PASSWORD
-        return None
+        return TARGET_PASSWORD
 
     def _scram_auth(self, password: str) -> None:
         first_nonce = secrets.token_hex(32)
@@ -825,7 +830,7 @@ class B525Client:
             if cached_password is not None:
                 return cached_password
             detected = self.detect_password()
-            wanted = [detected] if detected else list(PASSWORDS)
+            wanted = [detected]
         else:
             wanted = list(candidates)
 

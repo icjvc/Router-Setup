@@ -251,7 +251,7 @@
         updateSetupButtons();
       }, 5 * 60 * 1000);
       toast(
-        "The router is temporarily locked after repeated sign-ins. Wait five minutes before trying again.",
+        "Router locked (108010) - wait 5 min",
         "error"
       );
     } else {
@@ -1818,7 +1818,7 @@
     } else if (state.wifiKnown && !state.wifiConnected) {
       reason = "Connect to the router's Wi-Fi first.";
     } else if (now < state.lockoutUntil) {
-      reason = "The router is temporarily locked after repeated sign-ins.";
+      reason = "Router locked (108010) - wait 5 min";
       text = "Router locked — wait";
     } else if (now < state.pauseUntil) {
       reason = "The router is restarting.";
