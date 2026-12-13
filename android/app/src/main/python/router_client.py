@@ -20,6 +20,7 @@ import logging
 import os
 import re
 import secrets
+import sys
 import tempfile
 import threading
 import time
@@ -31,12 +32,74 @@ import requests
 
 DEFAULT_URL = os.environ.get("B525_ROUTER_URL", "http://192.168.8.1").rstrip("/")
 USERNAME = "admin"
+
+# Credentials are never stored in this Git-tracked file.  They are read from a
+# local (gitignored) ``secrets_config.json`` bundled into the APK, or from the
+# B525_* environment variables.  Safe placeholders are used when neither is
+# available so a public checkout never contains a real password.
+SECRETS_FILE_NAME = "secrets_config.json"
+FALLBACK_PASSWORD = "ChangeMe1234"
+
+
+def _secrets_candidates() -> list[str]:
+    candidates: list[str] = []
+    override = (os.environ.get("B525_SECRETS_FILE") or "").strip()
+    if override:
+        candidates.append(override)
+    candidates.append(os.path.join(os.getcwd(), SECRETS_FILE_NAME))
+    try:
+        here = os.path.dirname(os.path.abspath(__file__))
+    except NameError:  # pragma: no cover - __file__ always exists in practice
+        here = ""
+    if here:
+        candidates.append(os.path.join(here, SECRETS_FILE_NAME))
+    bundle_dir = getattr(sys, "_MEIPASS", None)
+    if bundle_dir:
+        candidates.append(os.path.join(bundle_dir, SECRETS_FILE_NAME))
+    if getattr(sys, "frozen", False):
+        candidates.append(
+            os.path.join(
+                os.path.dirname(os.path.abspath(sys.executable)), SECRETS_FILE_NAME
+            )
+        )
+    return candidates
+
+
+def _load_secrets() -> dict[str, str]:
+    data: dict[str, Any] = {}
+    for path in _secrets_candidates():
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                loaded = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        if isinstance(loaded, dict):
+            data = loaded
+            break
+
+    def pick(key: str, env_name: str, default: str) -> str:
+        for name in (key, key.lower()):
+            if data.get(name) is not None:
+                return str(data[name]).strip()
+        env_value = os.environ.get(env_name)
+        if env_value is not None:
+            return env_value.strip()
+        return default
+
+    return {
+        "password": pick("TARGET_PASSWORD", "B525_TARGET_PASSWORD", FALLBACK_PASSWORD),
+        "ssid": pick("TARGET_SSID", "B525_TARGET_SSID", ""),
+        "wifi_key": pick("TARGET_WIFI_KEY", "B525_TARGET_WIFI_KEY", ""),
+    }
+
+
+_SECRETS = _load_secrets()
+TARGET_PASSWORD = _SECRETS["password"] or FALLBACK_PASSWORD
+TARGET_SSID = _SECRETS["ssid"]
+TARGET_WIFI_KEY = _SECRETS["wifi_key"]
 # The router's configured password is tried first. The factory default is only
 # used as a fallback so routine launches never perform a failed login.
-PASSWORDS = ("admin1234", "admin")
-TARGET_PASSWORD = "admin1234"
-TARGET_SSID = "zain-B525-CA08"
-TARGET_WIFI_KEY = "12345677"
+PASSWORDS = (TARGET_PASSWORD, "admin")
 
 SESSION_CACHE_NAME = "b525_session.json"
 SESSION_CACHE_PATH = os.path.join(tempfile.gettempdir(), SESSION_CACHE_NAME)
@@ -530,6 +593,7 @@ class B525Client:
             include_token=False,
             allow_token_refresh=False,
             allow_relogin=False,
+            retry_initializing=False,
             sensitive_log=False,
         )
         self._extract_session_cookie(root)
@@ -538,6 +602,21 @@ class B525Client:
             self._set_token(token)
         elif not self.token:
             raise RouterError("Could not refresh the router session token.")
+
+    def probe_router(self, timeout: tuple[float, float] = (2.0, 3.0)) -> bool:
+        """One-shot SesTokInfo check used while waiting for a Wi-Fi reconnect."""
+        if self.session is None:
+            return False
+        try:
+            with self._http_lock:
+                response = self.session.get(
+                    self._url("api/webserver/SesTokInfo"),
+                    timeout=timeout,
+                    allow_redirects=False,
+                )
+        except requests.RequestException:
+            return False
+        return response.status_code == 200 and "TokInfo" in (response.text or "")
 
     # ------------------------------------------------------------------ HTTP
     def _request(
@@ -551,6 +630,7 @@ class B525Client:
         include_token: bool = True,
         allow_token_refresh: bool = True,
         allow_relogin: bool = True,
+        retry_initializing: bool = True,
         sensitive_log: bool = True,
     ) -> ET.Element:
         headers: dict[str, str] = {}
@@ -614,6 +694,31 @@ class B525Client:
                     include_token=include_token,
                     allow_token_refresh=False,
                     allow_relogin=allow_relogin,
+                    retry_initializing=retry_initializing,
+                    sensitive_log=sensitive_log,
+                )
+            if code in LOGIN_REQUIRED_CODES and retry_initializing:
+                # 100003 immediately after sign-in means the firmware has not
+                # finished initialising the session yet.  Wait, renew the
+                # SesTokInfo cookie, then retry exactly once so the first
+                # signal/status read succeeds (including after Auto Setup).
+                if sensitive_log:
+                    self.log("Router session is still initialising; retrying in 1.5 s…")
+                time.sleep(1.5)
+                try:
+                    self.refresh_token()
+                except RouterError:
+                    pass
+                return self._request(
+                    method,
+                    path,
+                    data,
+                    content_type=content_type,
+                    extra_headers=extra_headers,
+                    include_token=include_token,
+                    allow_token_refresh=allow_token_refresh,
+                    allow_relogin=allow_relogin,
+                    retry_initializing=False,
                     sensitive_log=sensitive_log,
                 )
             if code in LOGIN_REQUIRED_CODES and allow_relogin and self.password and self.logged_in:
@@ -629,6 +734,7 @@ class B525Client:
                     include_token=include_token,
                     allow_token_refresh=False,
                     allow_relogin=False,
+                    retry_initializing=False,
                     sensitive_log=sensitive_log,
                 )
             if code in WRONG_PASSWORD_CODES:
@@ -675,7 +781,13 @@ class B525Client:
         return "quicksetup" in (response.text or "").lower()
 
     def _probe_firstlogin(self) -> bool | None:
-        """Return the router's ``firstlogin`` flag, or None when unavailable."""
+        """Return True when the factory ``admin`` password is still in use.
+
+        On this firmware ``firstlogin == 0`` means the default password has not
+        been changed yet (the web UI forces Quick Setup / modify-password), so
+        ``0`` must select ``admin`` first.  ``firstlogin == 1`` means the admin
+        password was already configured.
+        """
         try:
             if self.session is None:
                 self._creating_session()
@@ -693,9 +805,9 @@ class B525Client:
         except RouterError:
             return None
         value = _find_text(root, "firstlogin")
-        if value == "1":
-            return True
         if value == "0":
+            return True
+        if value == "1":
             return False
         return None
 
@@ -704,8 +816,8 @@ class B525Client:
 
         ``admin`` is selected when ``html/quicksetup.html`` is served directly
         (status 200 without a redirect to home.html) or when
-        ``api/user/state-login`` reports ``<firstlogin>1</firstlogin>``.
-        Otherwise the configured ``admin1234`` is tried first.  ``login()``
+        ``api/user/state-login`` reports ``<firstlogin>0</firstlogin>``.
+        Otherwise the configured password is tried first.  ``login()``
         makes at most one fallback attempt to the other password.
         """
         if self._probe_quicksetup() or self._probe_firstlogin() is True:
@@ -879,8 +991,8 @@ class B525Client:
         self.logged_in = False
         self.password = None
         raise AuthError(
-            "Could not sign in to the router. Make sure the admin password is "
-            "'admin1234' or the factory default 'admin', or reset the router and try again.",
+            "Could not sign in to the router. Check the admin password in "
+            "secrets_config.json (or the factory default 'admin') and try again.",
             last_code,
         ) from last_error
 
@@ -1165,7 +1277,13 @@ class B525Client:
         except RouterError:
             return {"auto_update": "1", "ui_download": ui_download}
 
-    def set_wifi_24(self, ssid: str, key: str) -> None:
+    def set_wifi_24(self, ssid: str, key: str, *, verify: bool = True) -> None:
+        """Write the 2.4 GHz SSID/key.
+
+        ``verify=False`` is used when the caller knows the Wi-Fi restart will
+        drop its own connection (Android), so it must not wait on a follow-up
+        GET that cannot succeed until the client reconnects.
+        """
         ssids = self.get_wlan_ssids()
         if not ssids:
             raise RouterError("The router did not return any Wi-Fi settings.")
@@ -1226,6 +1344,8 @@ class B525Client:
             content_type=content_type,
             extra_headers=extra,
         )
+        if not verify:
+            return
 
         deadline = time.time() + 20
         last_ssid = ""
@@ -1267,6 +1387,100 @@ class B525Client:
             allow_relogin=False,
         )
         self.password = new
+
+    def get_basic_information(self) -> dict[str, str]:
+        """Return the router's basic information, including restore state."""
+        return _children_dict(self._request("GET", "api/device/basic_information"))
+
+    def clear_restore_default(self) -> bool:
+        """Clear the factory-restore flag that forces the quicksetup page."""
+        try:
+            info = self.get_basic_information()
+        except RouterError:
+            return False
+        if str(info.get("restore_default_status") or "").strip() != "1":
+            return False
+        xml = _build_xml([("restore_default_status", "0")])
+        try:
+            self._request(
+                "POST",
+                "api/device/basic_information",
+                xml,
+                content_type=FORM_TYPE,
+            )
+        except RouterError as exc:
+            if exc.code in {"100002", "100004"}:
+                self.log("The router does not expose the restore-default flag.")
+                return False
+            raise
+        return True
+
+    def needs_factory_setup(self) -> bool:
+        """Return True while the router still requires first-time setup."""
+        if (self.password or "").strip() == "admin":
+            return True
+        try:
+            state = self.state_login()
+        except RouterError:
+            state = self.state or {}
+        if str(state.get("firstlogin") or "").strip() == "0":
+            return True
+        try:
+            info = self.get_basic_information()
+        except RouterError:
+            info = {}
+        return str(info.get("restore_default_status") or "").strip() == "1"
+
+    def complete_factory_setup(
+        self,
+        current: str = "admin",
+        new: str = TARGET_PASSWORD,
+        *,
+        apply_wifi: bool = True,
+        verify_wifi: bool = True,
+    ) -> bool:
+        """Finish the factory Quick Setup without changing the Wi-Fi SSID.
+
+        Mirrors the router's own quicksetup.js sequence: change the admin
+        password, sign in again with it, enable auto-update, clear the
+        restore-default flag, then change only the 2.4 GHz WPA key while
+        writing every existing SSID back unchanged.
+        """
+        if not self.logged_in:
+            self.login()
+        if not self.needs_factory_setup():
+            return False
+        if self.password == current:
+            self.change_password(current, new)
+            # password_scram invalidates the session; use a fresh SesTokInfo.
+            self.reconnect(new)
+        elif self.password != new:
+            raise AuthError(
+                "The router still requires first-time setup, but its current "
+                "admin password is neither the factory default nor the "
+                "configured password."
+            )
+
+        self.set_autoupdate()
+        self.clear_restore_default()
+        self.state_login()
+
+        if apply_wifi:
+            ssids = self.get_wlan_ssids()
+            ssid = (ssids[0].get("WifiSsid") or "").strip() if ssids else ""
+            if not ssid:
+                raise RouterError("The router did not report its current Wi-Fi name.")
+            try:
+                self.set_wifi_24(ssid, TARGET_WIFI_KEY, verify=verify_wifi)
+            except RouterError as exc:
+                # With verify_wifi=False the Wi-Fi restart is expected to drop
+                # the caller's own connection; the caller waits and reconnects.
+                if verify_wifi or exc.code != "NETWORK":
+                    raise
+                self.log(
+                    "Wi-Fi restarted while applying the new key; waiting for reconnect."
+                )
+        return True
 
     def set_net_mode(self, code: str) -> dict[str, Any]:
         option = BAND_OPTIONS_BY_CODE.get(code)

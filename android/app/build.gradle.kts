@@ -12,8 +12,8 @@ android {
         applicationId = "com.elliot.b525mobile"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10
-        versionName = "1.0.9"
+        versionCode = 12
+        versionName = "1.0.11"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -48,6 +48,21 @@ chaquopy {
             install("requests")
         }
     }
+}
+
+dependencies {
+    implementation("androidx.core:core:1.13.1")
+}
+
+// The credentials file is gitignored at the repository root but must ship
+// inside the APK. Copy it into the Chaquopy Python sources before packaging;
+// when it is absent the app falls back to safe placeholder credentials.
+val secretsSource = rootProject.file("../secrets_config.json")
+val secretsTarget = file("src/main/python/secrets_config.json")
+if (secretsSource.isFile) {
+    secretsSource.copyTo(secretsTarget, overwrite = true)
+} else if (secretsTarget.exists()) {
+    secretsTarget.delete()
 }
 
 afterEvaluate {

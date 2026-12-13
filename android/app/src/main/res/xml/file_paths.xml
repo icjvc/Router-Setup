@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Downloaded update APKs live in the app's external files directory. -->
+    <external-files-path name="updates" path="Download/" />
+    <cache-path name="update_cache" path="updates/" />
+</paths>

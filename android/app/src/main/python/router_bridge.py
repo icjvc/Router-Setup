@@ -23,6 +23,7 @@ from router_client import (
     BAND_OPTIONS,
     DEFAULT_URL,
     DNS_OPTIONS,
+    TARGET_PASSWORD,
     AuthError,
     RouterError,
     active_band_code,
@@ -32,7 +33,8 @@ from router_client import (
 
 LOG = logging.getLogger("b525.bridge")
 
-DEFAULT_PASSWORD = "admin1234"
+# Comes from the gitignored secrets_config.json bundled into the APK.
+DEFAULT_PASSWORD = TARGET_PASSWORD
 SETTINGS_FILE = "settings.json"
 SESSION_FILE = "session.json"
 LOG_FILE = "b525-mobile.log"
@@ -42,6 +44,10 @@ LOG_FILE = "b525-mobile.log"
 RECOVERABLE_CODES = {"NETWORK", "125002", "125003", "108003"}
 RECONNECT_TIMEOUT = 35.0
 RECONNECT_POLL = 1.5
+FACTORY_SETUP_MESSAGE = "Router is in factory-reset mode — run Auto Setup first."
+_FACTORY_CHECK_SECONDS = 30.0
+_factory_checked_at = 0.0
+_factory_needs_setup = False
 
 SETUP_STEPS = (
     ("login", "Sign in to router"),
@@ -220,7 +226,8 @@ def _candidates() -> list[str] | None:
 
     For the default setup the client inspects the router landing page and only
     tries the password that firmware actually expects (admin for a factory
-    router, admin1234 for a configured router) instead of trying both.
+    router, the configured password for a configured router) instead of trying
+    both.
     """
     password = _settings.get("password") or DEFAULT_PASSWORD
     if password == DEFAULT_PASSWORD:
@@ -244,8 +251,39 @@ def _make_client() -> B525Client:
         return _client
 
 
+def _factory_setup_state(client: B525Client) -> bool:
+    """Return the cached "still needs first-time setup" flag.
+
+    ``needs_factory_setup`` costs two extra requests, so the 2-second status
+    poll must not repeat it.  The cache is invalidated whenever a session ends
+    or Auto Setup finishes.
+    """
+    global _factory_checked_at, _factory_needs_setup
+    now = time.monotonic()
+    if _factory_checked_at and now - _factory_checked_at < _FACTORY_CHECK_SECONDS:
+        return _factory_needs_setup
+    try:
+        _factory_needs_setup = bool(client.needs_factory_setup())
+    except RouterError:
+        _factory_needs_setup = False
+    _factory_checked_at = now
+    return _factory_needs_setup
+
+
+def _invalidate_factory_state() -> None:
+    global _factory_checked_at
+    _factory_checked_at = 0.0
+
+
+def _require_manual_edit_allowed(client: B525Client) -> None:
+    """Block manual writes until Auto Setup has completed on a fresh router."""
+    if _factory_setup_state(client):
+        raise RouterError(FACTORY_SETUP_MESSAGE, "FACTORY")
+
+
 def _close_client(logout: bool = True) -> None:
     global _client
+    _invalidate_factory_state()
     client = _client
     _client = None
     if client is None:
@@ -323,7 +361,7 @@ def _wait_router_back(
         except AuthError:
             raise
         except RouterError as exc:
-            if exc.code in {"108006", "108010"}:
+            if exc.code in {"108006", "108007", "108010"}:
                 raise
             continue
         except Exception:
@@ -527,6 +565,10 @@ def _run_setup() -> None:
             for step in _job.get("steps", []):
                 if step.get("id") == _job.get("current"):
                     step["state"] = "error"
+    finally:
+        # Auto Setup may have cleared the factory state; let the next status
+        # poll re-check instead of trusting the pre-setup cache.
+        _invalidate_factory_state()
 
 
 def _run_step(step_id: str, function: Callable[[], Any]) -> None:
@@ -542,7 +584,7 @@ def _setup_login() -> str:
     client = _ensure_login()
     password = client.password or _settings["password"]
     if password == "admin":
-        return "Signed in with the factory password. Wi-Fi settings left unchanged."
+        return "Signed in with the factory password. First-time setup runs next."
     return f"Signed in with {password}."
 
 
@@ -563,34 +605,52 @@ def _setup_check() -> str:
 
 
 def _wait_for_wifi_reconnect() -> None:
-    """Wait for Wi-Fi to return after Quick Setup, then refresh the session."""
+    """Poll SesTokInfo until the phone rejoins, then sign in with the new password."""
     _job_message("Waiting for Wi-Fi reconnect...")
-    LOG.info("Waiting for Wi-Fi reconnect after Quick Setup")
+    LOG.info("Waiting for Wi-Fi reconnect after the Wi-Fi key change")
     client = _make_client()
-    deadline = time.monotonic() + 20.0
+    deadline = time.monotonic() + 35.0
     while True:
         if _cancel.is_set():
             raise SetupCancelled()
-        try:
-            # Plain GET of api/webserver/SesTokInfo.
-            client.refresh_token()
+        # One short SesTokInfo GET every 2 seconds; probe_router() does not
+        # inherit the normal 3-attempt retry, so the deadline stays accurate.
+        if client.probe_router():
             break
-        except RouterError:
-            if time.monotonic() >= deadline:
-                raise RouterError(
-                    "The router did not come back after Quick Setup. "
-                    "Reconnect to its Wi-Fi and try again."
-                )
-            time.sleep(2.0)
-    _job_message("Wi-Fi reconnected. Refreshing session...")
-    client.reconnect(DEFAULT_PASSWORD)
-    LOG.info("Re-logged in with %s after Quick Setup", DEFAULT_PASSWORD)
+        if time.monotonic() >= deadline:
+            raise RouterError(
+                "The router did not come back after the Wi-Fi password change. "
+                "Reconnect to its Wi-Fi with the new password and try again."
+            )
+        time.sleep(2.0)
+    _job_message("Wi-Fi reconnected. Signing in again...")
+    password = _settings.get("password") or DEFAULT_PASSWORD
+    client.reconnect(password)
+    LOG.info("Re-logged in with the new admin password after the Wi-Fi key change")
+
+
+def _complete_factory_setup() -> str | None:
+    client = _ensure_login()
+    if not client.needs_factory_setup():
+        return None
+    _job_message("Completing first-time setup...")
+    LOG.info("Factory router detected; completing first-time setup")
+    password = _settings.get("password") or DEFAULT_PASSWORD
+    client.complete_factory_setup(
+        "admin",
+        password,
+        apply_wifi=True,
+        verify_wifi=False,
+    )
+    _wait_for_wifi_reconnect()
+    _invalidate_factory_state()
+    return "First-time setup completed; admin password and Wi-Fi key updated."
 
 
 def _setup_check_and_reconnect() -> str:
+    completed = _complete_factory_setup()
     detail = _setup_check()
-    _wait_for_wifi_reconnect()
-    return detail
+    return completed or detail
 
 
 def _setup_band(preset: dict[str, Any] | None = None) -> str:
@@ -692,6 +752,7 @@ def _quick_status_locked() -> dict[str, Any]:
         "monitoring": monitoring,
         "updated": time.strftime("%H:%M:%S"),
         "serving_text": _serving_text(signal),
+        "needs_factory_setup": _factory_setup_state(client),
     }
 
 
@@ -784,6 +845,7 @@ def set_band(payload: dict[str, Any]) -> dict[str, Any]:
     code = str(payload.get("code") or "")
     with _state_lock:
         client = _ensure_login()
+        _require_manual_edit_allowed(client)
         result = _execute_with_reconnect(lambda: client.set_net_mode(code))
         return {
             "result": result,
@@ -795,6 +857,7 @@ def set_antenna(payload: dict[str, Any]) -> dict[str, Any]:
     value = int(payload.get("value"))
     with _state_lock:
         client = _ensure_login()
+        _require_manual_edit_allowed(client)
         result = _execute_with_reconnect(lambda: client.set_antenna_type(value))
         return {"result": result}
 
@@ -803,6 +866,7 @@ def set_dns(payload: dict[str, Any]) -> dict[str, Any]:
     provider = str(payload.get("provider") or "")
     with _state_lock:
         client = _ensure_login()
+        _require_manual_edit_allowed(client)
         result = _execute_with_reconnect(lambda: client.set_dns(provider))
         return {"result": result}
 
@@ -810,6 +874,7 @@ def set_dns(payload: dict[str, Any]) -> dict[str, Any]:
 def reboot_router(_payload: dict[str, Any] | None = None) -> dict[str, Any]:
     with _state_lock:
         client = _ensure_login()
+        _require_manual_edit_allowed(client)
         # Confirm the router is reachable before issuing the reboot, so a Wi-Fi
         # problem is not mistaken for a successful reboot.
         client.bootstrap()

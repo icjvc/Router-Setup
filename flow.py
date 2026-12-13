@@ -10,6 +10,7 @@ from router_client import (
     ANTENNA_VALUE_BY_LABEL,
     B525Client,
     DNS_OPTIONS,
+    TARGET_PASSWORD,
     RouterError,
     make_snapshot,
 )
@@ -71,7 +72,6 @@ class SetupFlow:
             self._login()
             if self.auto_setup:
                 self._check_config_step()
-                self._wait_after_quick_setup()
                 self._band_step()
                 self._antenna_step()
                 self._dns_step()
@@ -116,6 +116,7 @@ class SetupFlow:
     def _check_config_step(self) -> None:
         self._check_cancel()
         self._step(2, "running", "Checking configuration…")
+        self._complete_factory_setup()
         # Read current state so the following steps act on fresh data.
         try:
             self.client.get_net_mode()
@@ -125,29 +126,19 @@ class SetupFlow:
             pass
         self._step(2, "done", "")
 
-    def _wait_after_quick_setup(self) -> None:
-        """Wait for Wi-Fi to return, then refresh the session once."""
+    def _complete_factory_setup(self) -> None:
         self._check_cancel()
-        self._step(2, "running", "Waiting for Wi-Fi reconnect...")
-        self._message("Waiting for Wi-Fi reconnect...")
-        deadline = time.monotonic() + 20.0
-        while True:
-            self._check_cancel()
-            try:
-                # Plain GET of api/webserver/SesTokInfo.
-                self.client.refresh_token()
-                break
-            except RouterError:
-                if time.monotonic() >= deadline:
-                    raise RouterError(
-                        "The router did not come back after Quick Setup. "
-                        "Reconnect to its Wi-Fi and try again."
-                    )
-                time.sleep(2.0)
-        # One fresh login with the configured password (never the factory one).
-        self.client.reconnect("admin1234")
-        self._step(2, "done", "")
-        self._message("Wi-Fi reconnected. Session refreshed.")
+        if not self.client.needs_factory_setup():
+            return
+        self._step(2, "running", "Completing first-time setup…")
+        self._message("Changing the admin and Wi-Fi passwords…")
+        self.client.complete_factory_setup(
+            "admin",
+            TARGET_PASSWORD,
+            apply_wifi=True,
+            verify_wifi=True,
+        )
+        self._message("First-time setup completed.")
 
     def _band_step(self) -> None:
         self._check_cancel()
@@ -223,7 +214,20 @@ class SetupFlow:
             ssids = self.client.get_wlan_ssids()
         except RouterError:
             ssids = []
-        snapshot = self.client.refresh_snapshot()
+        try:
+            snapshot = self.client.refresh_snapshot()
+        except RouterError:
+            # Right after sign-in (or after a band/Wi-Fi reset) the firmware may
+            # still be initialising. Wait, renew the token, and retry once so
+            # the dashboard is populated on the first attempt.
+            self._check_cancel()
+            self._message("Router is still initialising; retrying…")
+            try:
+                self.client.refresh_token()
+            except RouterError:
+                pass
+            time.sleep(1.5)
+            snapshot = self.client.refresh_snapshot()
         data = make_snapshot(
             info=info,
             signal=snapshot["signal"],

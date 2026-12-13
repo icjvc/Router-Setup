@@ -30,6 +30,7 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import com.chaquo.python.PyObject
 import com.chaquo.python.Python
+import androidx.core.content.FileProvider
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
@@ -69,7 +70,9 @@ class MainActivity : Activity() {
         Thread(runnable, "b525-update").apply { isDaemon = true }
     }
     private val updateCheckRunning = AtomicBoolean(false)
+    private val internetAvailable = AtomicBoolean(false)
     private var updateDownloadId = -1L
+    private var updateDownloadPath: String? = null
     private var downloadReceiverRegistered = false
 
     @Volatile private var bridgeModule: PyObject? = null
@@ -112,6 +115,54 @@ class MainActivity : Activity() {
             if (wifiNetwork == network) {
                 bindTo(network)
             }
+        }
+    }
+
+    private val updateNetworkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            checkInternetForUpdates(network)
+        }
+
+        override fun onCapabilitiesChanged(
+            network: Network,
+            networkCapabilities: NetworkCapabilities,
+        ) {
+            checkInternetForUpdates(network, networkCapabilities)
+        }
+
+        override fun onLost(network: Network) {
+            if (findInternetNetwork() == null) {
+                internetAvailable.set(false)
+            }
+        }
+    }
+
+    /**
+     * Re-arm the silent update check when internet connectivity appears, so a
+     * phone that starts offline still notices a new release once it connects.
+     */
+    private fun checkInternetForUpdates(
+        network: Network,
+        capabilities: NetworkCapabilities? = null,
+    ) {
+        val caps = capabilities ?: connectivityManager.getNetworkCapabilities(network) ?: return
+        val online =
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        if (online && internetAvailable.compareAndSet(false, true)) {
+            checkForUpdates(true)
+        }
+    }
+
+    private fun registerInternetCallback() {
+        internetAvailable.set(findInternetNetwork() != null)
+        try {
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            connectivityManager.registerNetworkCallback(request, updateNetworkCallback)
+        } catch (error: Exception) {
+            Log.w(TAG, "Could not register the internet callback", error)
         }
     }
 
@@ -187,6 +238,7 @@ class MainActivity : Activity() {
         executor.execute { initializePython() }
 
         requestWifiNetwork()
+        registerInternetCallback()
         webView.loadUrl(ASSET_URL)
     }
 
@@ -418,6 +470,7 @@ class MainActivity : Activity() {
                 connection.connectTimeout = 10000
                 connection.readTimeout = 15000
                 connection.setRequestProperty("Accept", "application/vnd.github+json")
+                connection.setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
                 connection.setRequestProperty(
                     "User-Agent",
                     "B525-Mobile/${BuildConfig.VERSION_NAME}",
@@ -470,16 +523,23 @@ class MainActivity : Activity() {
                         val available = compareVersions(latestVersion, currentVersion) > 0
                         val releaseUrl = release.optString("html_url").ifBlank { RELEASES_URL }
                         var apkUrl = ""
+                        var fallbackApkUrl = ""
                         val assets = release.optJSONArray("assets")
                         if (assets != null) {
                             for (index in 0 until assets.length()) {
                                 val asset = assets.optJSONObject(index) ?: continue
-                                if (asset.optString("name") == APK_ASSET_NAME) {
-                                    apkUrl = asset.optString("browser_download_url")
+                                val name = asset.optString("name")
+                                val downloadUrl = asset.optString("browser_download_url")
+                                if (name == APK_ASSET_NAME) {
+                                    apkUrl = downloadUrl
                                     break
+                                }
+                                if (fallbackApkUrl.isEmpty() && name.endsWith(".apk")) {
+                                    fallbackApkUrl = downloadUrl
                                 }
                             }
                         }
+                        if (apkUrl.isEmpty()) apkUrl = fallbackApkUrl
                         result.put("ok", true)
                         result.put("available", available)
                         result.put("latest", tag)
@@ -617,6 +677,7 @@ class MainActivity : Activity() {
             if (directory != null) {
                 val existing = File(directory, fileName)
                 if (existing.exists()) existing.delete()
+                updateDownloadPath = existing.absolutePath
             }
             registerDownloadReceiver()
             val request = DownloadManager.Request(parsed)
@@ -710,9 +771,22 @@ class MainActivity : Activity() {
             openInstallPermissionSettings()
             return
         }
+        // Share the downloaded APK through the FileProvider declared in the
+        // manifest; Android 7+ forbids exposing file:// URIs to the installer.
+        val path = updateDownloadPath
+        val shareUri = if (path != null) {
+            try {
+                FileProvider.getUriForFile(this, "$packageName.fileprovider", File(path))
+            } catch (error: Exception) {
+                Log.e(TAG, "Could not share the downloaded APK", error)
+                uri
+            }
+        } else {
+            uri
+        }
         try {
             val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, "application/vnd.android.package-archive")
+                setDataAndType(shareUri, "application/vnd.android.package-archive")
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             startActivity(intent)
@@ -812,6 +886,11 @@ class MainActivity : Activity() {
             }
         }
         connectivityManager.bindProcessToNetwork(null)
+        try {
+            connectivityManager.unregisterNetworkCallback(updateNetworkCallback)
+        } catch (error: Exception) {
+            Log.w(TAG, "Could not unregister the internet callback", error)
+        }
         unregisterDownloadReceiver()
         requestShutdown()
         webView.removeJavascriptInterface("AndroidBridge")

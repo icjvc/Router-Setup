@@ -93,6 +93,8 @@ DEFAULT_PRESET: dict[str, str] = {
 # Option labels for the gear modal's "Preferred DNS" dropdown.
 GEAR_DNS_OPTIONS = ["Auto (ISP)", "Cloudflare (1.1.1.1)", "Google (8.8.8.8)"]
 
+FACTORY_SETUP_MESSAGE = "Router is in factory-reset mode — run Auto Setup first."
+
 
 def preset_path() -> str:
     base = os.environ.get("LOCALAPPDATA") or os.path.expandvars("%LOCALAPPDATA%")
@@ -491,6 +493,7 @@ class App:
         self._current_band_code: str | None = None
         self._current_antenna = 0
         self._current_dns = "Auto (ISP)"
+        self.needs_factory_setup = False
         self._band_label_to_code: dict[str, str] = {}
         self._band_code_to_label: dict[str, str] = {}
         self._band_options: list[dict[str, str]] = []
@@ -1151,12 +1154,18 @@ class App:
         if hasattr(self, "status_activity"):
             self.status_activity.configure(text=short)
 
+    def _factory_guard(self) -> None:
+        """Refuse manual edits until Auto Setup has finished on a fresh router."""
+        self._set_activity(FACTORY_SETUP_MESSAGE)
+        messagebox.showwarning("Factory reset", FACTORY_SETUP_MESSAGE, parent=self.root)
+
     def _set_busy(self, busy: bool) -> None:
         self.running = busy
         self._set_header_buttons(not busy and not self._closing)
         self._set_controls_enabled(not busy and not self.control_busy)
 
     def _set_controls_enabled(self, enabled: bool) -> None:
+        enabled = enabled and not self.needs_factory_setup
         state = "readonly" if enabled else "disabled"
         for combo in (self.band_combo, self.antenna_combo, self.dns_combo):
             combo.configure(state=state)
@@ -1165,8 +1174,10 @@ class App:
     def _set_header_buttons(
         self, enabled: bool, *, reboot: bool | None = None
     ) -> None:
+        if reboot is None:
+            reboot = enabled and not self.needs_factory_setup
         _set_enabled(self.refresh_btn, enabled)
-        _set_enabled(self.reboot_btn, enabled if reboot is None else reboot)
+        _set_enabled(self.reboot_btn, reboot)
         if hasattr(self, "run_setup_btn"):
             _set_enabled(self.run_setup_btn, enabled)
         if hasattr(self, "gear_btn"):
@@ -1477,10 +1488,14 @@ class App:
         self._set_devices(event.get("devices") or {})
         if not self.running and not self.control_busy and not self.refreshing:
             if str(self.status_label.cget("text")) in ("RETRYING", "ERROR"):
-                self._set_status("LIVE", GREEN)
-                self._set_activity(
-                    "Live monitoring active · signal and devices update every 2 s."
-                )
+                if self.needs_factory_setup:
+                    self._set_status("SETUP", AMBER)
+                    self._set_activity(FACTORY_SETUP_MESSAGE)
+                else:
+                    self._set_status("LIVE", GREEN)
+                    self._set_activity(
+                        "Live monitoring active · signal and devices update every 2 s."
+                    )
 
     def _set_devices(self, devices: dict[str, Any]) -> None:
         self._devices = devices or {}
@@ -1513,6 +1528,10 @@ class App:
                 signal = client.get_signal()
                 monitoring = client.get_monitoring_status()
                 options = client.get_band_options()
+                try:
+                    needs_factory_setup = client.needs_factory_setup()
+                except Exception:
+                    needs_factory_setup = False
                 self.queue.put(
                     {
                         "type": "status",
@@ -1526,6 +1545,7 @@ class App:
                             "signal": signal,
                             "monitoring": monitoring,
                             "options": options,
+                            "needs_factory_setup": needs_factory_setup,
                         },
                     }
                 )
@@ -1580,10 +1600,17 @@ class App:
             text=f"Updated: {data.get('updated') or _clock()}"
         )
         self._set_devices(data.get("devices") or {})
-        self._set_status("LIVE", GREEN)
-        self._set_activity("Live monitoring active · signal and devices update every 2 s.")
-        self.live_label.configure(text="LIVE")
+        self.needs_factory_setup = bool(data.get("needs_factory_setup"))
+        if self.needs_factory_setup:
+            self._set_status("SETUP", AMBER)
+            self._set_activity(FACTORY_SETUP_MESSAGE)
+        else:
+            self._set_status("LIVE", GREEN)
+            self._set_activity("Live monitoring active · signal and devices update every 2 s.")
         self._set_controls_enabled(True)
+        self._set_header_buttons(not self.running and not self._closing)
+        if self.needs_factory_setup:
+            self.live_label.configure(text="SETUP")
 
     def _sync_band_combo(self, code: str | None) -> None:
         if code and code in self._band_code_to_label:
@@ -1668,6 +1695,9 @@ class App:
         if self.client is None or not self.session_ready:
             self._set_activity("Connect to the router before rebooting.")
             return
+        if self.needs_factory_setup:
+            self._factory_guard()
+            return
         confirmed = messagebox.askyesno(
             "Reboot router",
             "Restart the router now?\n\n"
@@ -1698,6 +1728,10 @@ class App:
     def _on_band_selected(self) -> None:
         if self.running or self.control_busy or self.client is None:
             return
+        if self.needs_factory_setup:
+            self._factory_guard()
+            self._sync_controls()
+            return
         label = self.band_var.get()
         code = self._band_label_to_code.get(label)
         if not code or code == self._current_band_code:
@@ -1710,6 +1744,10 @@ class App:
 
     def _on_antenna_selected(self) -> None:
         if self.running or self.control_busy or self.client is None:
+            return
+        if self.needs_factory_setup:
+            self._factory_guard()
+            self._sync_controls()
             return
         label = self.antenna_var.get()
         value = next(
@@ -1726,6 +1764,10 @@ class App:
 
     def _on_dns_selected(self) -> None:
         if self.running or self.control_busy or self.client is None:
+            return
+        if self.needs_factory_setup:
+            self._factory_guard()
+            self._sync_controls()
             return
         label = self.dns_var.get()
         if label not in {item[0] for item in DNS_OPTIONS} or label == self._current_dns:

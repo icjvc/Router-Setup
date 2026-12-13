@@ -22,6 +22,7 @@ android/local.properties
 settings.json
 session.json
 b525_session.json
+secrets_config.json
 
 # OS noise
 Thumbs.db
